@@ -1,0 +1,6 @@
+{
+  "name": "FleetTrack Logistics",
+  "description": "Live fleet tracking, multi-stop vehicle booking with overlap prevention, driver GPS sharing, and comprehensive PDF/CSV trip reports.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
