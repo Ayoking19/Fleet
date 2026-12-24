@@ -244,7 +244,12 @@ export const DriversPanel: React.FC<{ vehicles: Vehicle[]; onToast: ToastFn }> =
                   method: 'PUT',
                   body: {
                     name: editing.name,
+                    staffId: editing.staffId,
                     phone: editing.phone,
+                    email: editing.email || '',
+                    address: editing.address || '',
+                    emergencyContact: editing.emergencyContact || '',
+                    notes: editing.notes || '',
                     employment: editing.employment,
                     licenceNumber: editing.licenceNumber,
                     licenceCategory: editing.licenceCategory,
@@ -276,6 +281,38 @@ export const DriversPanel: React.FC<{ vehicles: Vehicle[]; onToast: ToastFn }> =
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
               <label className="space-y-1 font-medium text-[#334155]">
+                Full Name
+                <input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} className={INPUT_CLS} />
+              </label>
+              <label className="space-y-1 font-medium text-[#334155]">
+                Staff ID
+                <input value={editing.staffId} onChange={(e) => setEditing({ ...editing, staffId: e.target.value })} className={INPUT_CLS} />
+              </label>
+              <label className="space-y-1 font-medium text-[#334155]">
+                Phone
+                <input value={editing.phone} onChange={(e) => setEditing({ ...editing, phone: e.target.value })} className={INPUT_CLS} />
+              </label>
+              <label className="space-y-1 font-medium text-[#334155] sm:col-span-2">
+                Email Address
+                <input type="email" value={editing.email || ''} onChange={(e) => setEditing({ ...editing, email: e.target.value })} placeholder="driver@company.com" className={INPUT_CLS} />
+              </label>
+              <label className="space-y-1 font-medium text-[#334155]">
+                Employment
+                <select value={editing.employment} onChange={(e) => setEditing({ ...editing, employment: e.target.value as any })} className={INPUT_CLS}>
+                  <option value="permanent">Permanent</option>
+                  <option value="contract">Contract</option>
+                  <option value="outsourced">Outsourced</option>
+                </select>
+              </label>
+              <label className="space-y-1 font-medium text-[#334155] sm:col-span-2">
+                Home Address
+                <input value={editing.address || ''} onChange={(e) => setEditing({ ...editing, address: e.target.value })} placeholder="Residential address" className={INPUT_CLS} />
+              </label>
+              <label className="space-y-1 font-medium text-[#334155]">
+                Emergency Contact
+                <input value={editing.emergencyContact || ''} onChange={(e) => setEditing({ ...editing, emergencyContact: e.target.value })} placeholder="Name & phone" className={INPUT_CLS} />
+              </label>
+              <label className="space-y-1 font-medium text-[#334155]">
                 Punctuality (0-100)
                 <input type="number" min={0} max={100} value={editing.punctualityScore} onChange={(e) => setEditing({ ...editing, punctualityScore: Number(e.target.value) })} className={INPUT_CLS} />
               </label>
@@ -300,10 +337,6 @@ export const DriversPanel: React.FC<{ vehicles: Vehicle[]; onToast: ToastFn }> =
                 <input type="number" min={0} value={editing.yearsExperience} onChange={(e) => setEditing({ ...editing, yearsExperience: Number(e.target.value) })} className={INPUT_CLS} />
               </label>
               <label className="space-y-1 font-medium text-[#334155]">
-                Phone
-                <input value={editing.phone} onChange={(e) => setEditing({ ...editing, phone: e.target.value })} className={INPUT_CLS} />
-              </label>
-              <label className="space-y-1 font-medium text-[#334155]">
                 Licence Number
                 <input value={editing.licenceNumber} onChange={(e) => setEditing({ ...editing, licenceNumber: e.target.value })} className={INPUT_CLS} />
               </label>
@@ -324,12 +357,16 @@ export const DriversPanel: React.FC<{ vehicles: Vehicle[]; onToast: ToastFn }> =
                   <option value="E">Cat E</option>
                 </select>
               </label>
-              <label className="space-y-1 font-medium text-[#334155]">
+              <label className="space-y-1 font-medium text-[#334155] sm:col-span-2">
                 Assigned Vehicle
                 <select value={editing.assignedVehicleId || ''} onChange={(e) => setEditing({ ...editing, assignedVehicleId: e.target.value ? Number(e.target.value) : null })} className={INPUT_CLS}>
                   <option value="">Unassigned</option>
                   {vehicles.map((v) => <option key={v.id} value={v.id}>{v.plate}</option>)}
                 </select>
+              </label>
+              <label className="space-y-1 font-medium text-[#334155] sm:col-span-2 md:col-span-3">
+                Profile Notes (admin only)
+                <textarea rows={2} value={editing.notes || ''} onChange={(e) => setEditing({ ...editing, notes: e.target.value })} placeholder="Optional HR or operational notes" className={INPUT_CLS} />
               </label>
             </div>
             <div className="flex justify-end gap-2 pt-2">

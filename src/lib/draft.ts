@@ -4,8 +4,8 @@ const DRAFT_KEY = 'ft_draft_v2';
 
 export interface StoredDraft {
   tab?: DashboardTab;
-  subManage?: 'officials' | 'vehicles';
-  subAdd?: 'official' | 'vehicle';
+  subManage?: 'officials' | 'admins' | 'vehicles';
+  subAdd?: 'official' | 'admin' | 'vehicle';
   filter?: string;
   loginRole?: 'user' | 'driver' | 'admin';
   loginUsername?: string;
@@ -98,10 +98,11 @@ export function readPins(role: 'admin' | 'user'): DashboardTab[] {
           'reports',
           'policy',
           'audit',
+          'profile',
           'manage',
           'add',
         ]
-      : ['fleet', 'book', 'trips', 'policy'];
+      : ['fleet', 'book', 'trips', 'policy', 'profile'];
   const fallback: DashboardTab[] =
     role === 'admin' ? ['fleet', 'book', 'requests', 'executive'] : ['fleet', 'book', 'trips', 'policy'];
   try {

@@ -166,7 +166,7 @@ export interface DriverRating {
 
 export interface UserRecord {
   id: number;
-  type: 'user';
+  type: 'user' | 'admin';
   name: string;
   username: string;
   salt: string;
@@ -175,6 +175,12 @@ export interface UserRecord {
   staffId?: string;
   department?: string;
   region?: string;
+  phone?: string;
+  email?: string;
+  jobTitle?: string;
+  active?: boolean;
+  createdAt?: number;
+  lastLoginAt?: number;
   userCategory?:
     | 'Board & Executive'
     | 'Senior Management'
@@ -199,6 +205,26 @@ export interface UserRecord {
   policyAcceptedAt?: number;
 }
 
+export interface AdminRecord {
+  id: number;
+  name: string;
+  username: string;
+  salt: string;
+  hash: string;
+  isPrimary?: boolean;
+  staffId: string;
+  department: string;
+  region: string;
+  phone: string;
+  email: string;
+  jobTitle: string;
+  active: boolean;
+  createdAt: number;
+  lastLoginAt?: number;
+  policyAcceptedAt?: number;
+  promotedFromOfficial?: boolean;
+}
+
 // Module 2: Driver Management
 export interface DriverRecord {
   id: number;
@@ -221,6 +247,11 @@ export interface DriverRecord {
   conductScore: number;
   assignedVehicleId: number | null;
   policyAcceptedAt?: number;
+  email?: string;
+  address?: string;
+  emergencyContact?: string;
+  notes?: string;
+  lastLoginAt?: number;
 }
 
 // Module 3: Approved Routes & Travel Zones
@@ -378,6 +409,7 @@ export interface AppState {
   vehicles: VehicleRecord[];
   trips: TripRecord[];
   users: UserRecord[];
+  admins: AdminRecord[];
   drivers: DriverRecord[];
   routes: ApprovedRouteRecord[];
   documents: VehicleDocumentRecord[];

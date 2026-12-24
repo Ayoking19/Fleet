@@ -9,9 +9,10 @@ import {
   Search,
   Star,
   Truck,
+  UserCircle2,
   X,
 } from 'lucide-react';
-import { api } from '../lib/api.ts';
+import { api, isNetworkError } from '../lib/api.ts';
 import {
   defaultBookDraft,
   readDraft,
@@ -21,10 +22,12 @@ import {
   type StoredDraft,
 } from '../lib/draft.ts';
 import type {
+  AdminAccount,
   BookDraft,
   DashboardTab,
   FleetData,
   GeoPoint,
+  OfficialUser,
   SessionInfo,
   Trip,
   VehicleAvailability,
@@ -47,6 +50,7 @@ import {
 import { AuditPanel, PolicyPanel } from './enterprise/PolicyAndAudit.tsx';
 import { FleetMap, type PinTarget } from './FleetMap.tsx';
 import { AddTab, ManageTab } from './ManageAndAddTabs.tsx';
+import { ProfilePanel } from './ProfilePanel.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { ReportsPanel } from './ReportsPanel.tsx';
 import { TripCard } from './TripCard.tsx';
@@ -71,6 +75,7 @@ const TAB_LABELS: Record<DashboardTab, string> = {
   reports: 'Reports',
   policy: 'Policy',
   audit: 'Audit Log',
+  profile: 'Profile',
   manage: 'Manage',
   add: 'Add',
 };
@@ -88,6 +93,7 @@ const OVERLAY_TABS: DashboardTab[] = [
   'vendors',
   'policy',
   'audit',
+  'profile',
 ];
 
 const MENU_GROUPS: { title: string; tabs: DashboardTab[] }[] = [
@@ -101,7 +107,7 @@ const MENU_GROUPS: { title: string; tabs: DashboardTab[] }[] = [
   },
   {
     title: 'Intelligence & Admin',
-    tabs: ['executive', 'reports', 'policy', 'audit', 'manage', 'add'],
+    tabs: ['executive', 'reports', 'policy', 'audit', 'profile', 'manage', 'add'],
   },
 ];
 
@@ -145,10 +151,11 @@ export const DashboardView: React.FC<Props> = ({
             'reports',
             'policy',
             'audit',
+            'profile',
             'manage',
             'add',
           ]
-        : ['fleet', 'book', 'trips', 'policy'],
+        : ['fleet', 'book', 'trips', 'policy', 'profile'],
     [isAdmin],
   );
 
@@ -159,6 +166,7 @@ export const DashboardView: React.FC<Props> = ({
     vehicles: [],
     trips: [],
     users: [],
+    admins: [],
   });
   const [loading, setLoading] = useState(true);
 
@@ -179,10 +187,10 @@ export const DashboardView: React.FC<Props> = ({
   const [rateComment, setRateComment] = useState('');
   const [rateSaving, setRateSaving] = useState(false);
 
-  const [subManage, setSubManage] = useState<'officials' | 'vehicles'>(
+  const [subManage, setSubManage] = useState<'officials' | 'admins' | 'vehicles'>(
     initialDraft.subManage || 'officials',
   );
-  const [subAdd, setSubAdd] = useState<'official' | 'vehicle'>(
+  const [subAdd, setSubAdd] = useState<'official' | 'admin' | 'vehicle'>(
     initialDraft.subAdd || 'official',
   );
   const [filter, setFilter] = useState(initialDraft.filter || '');
@@ -208,6 +216,8 @@ export const DashboardView: React.FC<Props> = ({
   const [showMobileMap, setShowMobileMap] = useState(false);
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const pollInFlightRef = useRef(false);
+  const pollFailCountRef = useRef(0);
 
   // Persist draft across accidental refreshes (never passwords or PINs)
   useEffect(() => {
@@ -229,22 +239,61 @@ export const DashboardView: React.FC<Props> = ({
     writePins(role, pins);
   }, [role, pins]);
 
-  const refresh = async () => {
+  const refresh = async (isBackground = false) => {
+    if (isBackground && (document.hidden || pollInFlightRef.current)) return;
+    pollInFlightRef.current = true;
     try {
       const data = await api<FleetData>('/api/admin/fleet');
+      pollFailCountRef.current = 0;
       setFleet(data);
     } catch (err: any) {
-      if (err.status === 401) onLogout();
-      else onToast(err.message || 'Could not refresh fleet.', 'error');
+      if (err.status === 401) {
+        onLogout();
+        return;
+      }
+      if (isBackground) {
+        // Ignore transient hiccups when hidden or waking up from sleep/minimize.
+        if (document.hidden) return;
+        pollFailCountRef.current += 1;
+        if (pollFailCountRef.current === 3) {
+          onToast(
+            isNetworkError(err)
+              ? 'Unable to refresh live data. Please check your network connection.'
+              : err.message || 'Could not refresh fleet.',
+            'error',
+          );
+        }
+      } else {
+        onToast(
+          isNetworkError(err)
+            ? 'Please check your network connection and try again.'
+            : err.message || 'Could not refresh fleet.',
+          'error',
+        );
+      }
     } finally {
+      pollInFlightRef.current = false;
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    refresh();
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    refresh(false);
+    const timer = setInterval(() => {
+      if (!document.hidden) refresh(true);
+    }, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        // Reset failure count on wakeup so a brief reconnect doesn't trigger a false alarm.
+        pollFailCountRef.current = 0;
+        refresh(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
 
   // Close menu when tapping outside
@@ -436,6 +485,72 @@ export const DashboardView: React.FC<Props> = ({
       return true;
     } catch (err: any) {
       onToast(err.message || 'Could not update official.', 'error');
+      return false;
+    }
+  };
+
+  const handlePromoteUser = async (u: OfficialUser) => {
+    const ok = await onAsk(
+      `Promote ${u.name} (${u.username}) from Official to Administrator? They will move to the Admins table and keep their password.`,
+      'Promote to Admin',
+    );
+    if (!ok) return;
+    try {
+      await api(`/api/admin/users/${u.id}/promote`, { method: 'POST' });
+      onToast(`${u.name} is now an Administrator.`, 'success');
+      refresh();
+    } catch (err: any) {
+      onToast(err.message || 'Could not promote official.', 'error');
+    }
+  };
+
+  const handleEditAdmin = async (id: number, payload: Record<string, unknown>) => {
+    try {
+      await api(`/api/admin/admins/${id}`, { method: 'PUT', body: payload });
+      onToast('Administrator profile updated.', 'success');
+      refresh();
+      return true;
+    } catch (err: any) {
+      onToast(err.message || 'Could not update administrator.', 'error');
+      return false;
+    }
+  };
+
+  const handleRemoveAdmin = async (a: AdminAccount) => {
+    const ok = await onAsk(`Remove administrator account ${a.name} (${a.username})?`, 'Remove', true);
+    if (!ok) return;
+    try {
+      await api(`/api/admin/admins/${a.id}`, { method: 'DELETE' });
+      onToast('Administrator account removed.', 'success');
+      refresh();
+    } catch (err: any) {
+      onToast(err.message || 'Could not remove administrator.', 'error');
+    }
+  };
+
+  const handleDemoteAdmin = async (a: AdminAccount) => {
+    const ok = await onAsk(
+      `Demote ${a.name} (${a.username}) back to an Official? They will move back to the Officials table.`,
+      'Demote to Official',
+    );
+    if (!ok) return;
+    try {
+      await api(`/api/admin/admins/${a.id}/demote`, { method: 'POST' });
+      onToast(`${a.name} moved back to Officials.`, 'success');
+      refresh();
+    } catch (err: any) {
+      onToast(err.message || 'Could not demote administrator.', 'error');
+    }
+  };
+
+  const handleAddAdmin = async (payload: Record<string, unknown>) => {
+    try {
+      await api('/api/admin/admins', { method: 'POST', body: payload });
+      onToast('Administrator account created.', 'success');
+      refresh();
+      return true;
+    } catch (err: any) {
+      onToast(err.message || 'Could not create administrator.', 'error');
       return false;
     }
   };
@@ -633,11 +748,17 @@ export const DashboardView: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           <PWAInstallButton variant="header" />
-          <span className="hidden sm:inline text-xs text-slate-300 whitespace-nowrap">
-            {fleet.name}
-          </span>
+          <button
+            type="button"
+            onClick={() => openTab('profile')}
+            title="My Profile"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-2 sm:px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold text-white transition hover:bg-white/20 min-h-[34px] whitespace-nowrap cursor-pointer"
+          >
+            <UserCircle2 className="h-3.5 w-3.5 text-[#f57c1f]" />
+            <span className="hidden sm:inline max-w-[140px] truncate">{fleet.name}</span>
+          </button>
           <button
             type="button"
             onClick={onLogout}
@@ -953,11 +1074,16 @@ export const DashboardView: React.FC<Props> = ({
               subTab={subManage}
               onSubTabChange={setSubManage}
               users={fleet.users}
+              admins={fleet.admins || []}
               vehicles={fleet.vehicles}
               onRemoveUser={handleRemoveUser}
+              onPromoteUser={handlePromoteUser}
+              onEditUser={handleEditUser}
+              onEditAdmin={handleEditAdmin}
+              onRemoveAdmin={handleRemoveAdmin}
+              onDemoteAdmin={handleDemoteAdmin}
               onRemoveVehicle={handleRemoveVehicle}
               onUpdateVehicleStatus={handleUpdateVehicleStatus}
-              onEditUser={handleEditUser}
               onEditVehicle={handleEditVehicle}
               onStartDemo={handleStartDemo}
               onRemoveDemo={handleRemoveDemo}
@@ -973,6 +1099,7 @@ export const DashboardView: React.FC<Props> = ({
               onOfficialDraftChange={setAddOfficialDraft}
               onVehicleDraftChange={setAddVehicleDraft}
               onAddOfficial={handleAddOfficial}
+              onAddAdmin={handleAddAdmin}
               onAddVehicle={handleAddVehicle}
               onToast={onToast}
             />
@@ -1079,6 +1206,15 @@ export const DashboardView: React.FC<Props> = ({
             {activeTab === 'vendors' && isAdmin && <VendorsPanel onToast={onToast} />}
             {activeTab === 'policy' && <PolicyPanel onToast={onToast} />}
             {activeTab === 'audit' && isAdmin && <AuditPanel onToast={onToast} />}
+            {activeTab === 'profile' && (
+              <ProfilePanel
+                onToast={onToast}
+                onProfileUpdated={(nextName) => {
+                  setFleet((prev) => ({ ...prev, name: nextName }));
+                  refresh();
+                }}
+              />
+            )}
           </div>
         </div>
       )}

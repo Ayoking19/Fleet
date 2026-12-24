@@ -12,6 +12,21 @@ export function getMemoryToken(): string {
 export interface ApiError extends Error {
   status?: number;
   data?: any;
+  isNetwork?: boolean;
+}
+
+export function isNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as ApiError;
+  if (e.isNetwork) return true;
+  const msg = String(e.message || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('network request failed') ||
+    msg.includes('check your network connection')
+  );
 }
 
 export async function api<T = any>(
@@ -25,12 +40,19 @@ export async function api<T = any>(
   if (memoryToken) {
     headers.Authorization = `Bearer ${memoryToken}`;
   }
-  const res = await fetch(url, {
-    method: options.method || 'GET',
-    headers,
-    credentials: 'include',
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: options.method || 'GET',
+      headers,
+      credentials: 'include',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    const err: ApiError = new Error('Please check your network connection and try again.');
+    err.isNetwork = true;
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err: ApiError = new Error(data.error || 'Request failed. Please try again.');

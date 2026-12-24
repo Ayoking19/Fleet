@@ -16,7 +16,7 @@ interface Props {
 const ROLE_META: Record<Role, { label: string; hint: string; icon: React.FC<{ className?: string }> }> = {
   user: {
     label: 'Official',
-    hint: 'Request multi-stop vehicles, check off stops, and download your trip reports.',
+    hint: 'Sign in with your username or Staff ID to request vehicles and view your trip reports.',
     icon: Briefcase,
   },
   driver: {
@@ -26,7 +26,7 @@ const ROLE_META: Record<Role, { label: string; hint: string; icon: React.FC<{ cl
   },
   admin: {
     label: 'Administrator',
-    hint: 'Monitor all vehicles live, approve requests, manage accounts, and export company reports.',
+    hint: 'Primary admin signs in with "admin". Other administrators can use username or Staff ID.',
     icon: ShieldCheck,
   },
 };
@@ -61,7 +61,7 @@ export const LoginView: React.FC<Props> = ({
     e.preventDefault();
     const cleanUser = username.trim();
     if (!cleanUser) {
-      onToast(`Please fill in: ${isDriver ? 'Plate number' : 'Username'}`, 'error');
+      onToast(`Please fill in: ${isDriver ? 'Plate number' : 'Username or Staff ID'}`, 'error');
       return;
     }
     if (!secret) {
@@ -78,12 +78,25 @@ export const LoginView: React.FC<Props> = ({
         setMemoryToken(res.token);
         onLogin({ role: 'driver', name: res.name, plate: res.plate, vehicleId: res.vehicleId });
       } else {
-        const res = await api<{ token: string; role: 'admin' | 'user'; name: string }>('/api/login', {
+        const res = await api<{
+          token: string;
+          role: 'admin' | 'user';
+          name: string;
+          username?: string;
+          staffId?: string;
+          isPrimary?: boolean;
+        }>('/api/login', {
           method: 'POST',
           body: { role, username: cleanUser, password: secret },
         });
         setMemoryToken(res.token);
-        onLogin({ role: res.role, name: res.name, username: cleanUser });
+        onLogin({
+          role: res.role,
+          name: res.name,
+          username: res.username || cleanUser,
+          staffId: res.staffId,
+          isPrimary: res.isPrimary,
+        });
       }
       setSecret('');
     } catch (err: any) {
@@ -163,7 +176,7 @@ export const LoginView: React.FC<Props> = ({
             <div className="space-y-1.5 border-t border-white/10 pt-5 text-xs text-slate-300">
               <p className="font-semibold text-white">Pre-loaded workspace accounts</p>
               <p>
-                Admin: <span className="font-mono-num text-slate-100">admin</span> /{' '}
+                Primary Admin: <span className="font-mono-num text-slate-100">admin</span> /{' '}
                 <span className="font-mono-num text-slate-100">admin123</span>
               </p>
               <p>
@@ -171,7 +184,7 @@ export const LoginView: React.FC<Props> = ({
                 <span className="font-mono-num text-slate-100">2007</span>
               </p>
               <p>
-                Official: <span className="font-mono-num text-slate-100">ayo</span> (Ayomide Esther Oluyemi)
+                Official: <span className="font-mono-num text-slate-100">ayo</span> or Staff ID
               </p>
             </div>
           </div>
@@ -209,7 +222,7 @@ export const LoginView: React.FC<Props> = ({
             <div className="mt-5 space-y-4">
               <div>
                 <label htmlFor="login-id" className="block text-xs font-semibold text-[#0f2238]">
-                  {isDriver ? 'Plate number' : 'Username'}
+                  {isDriver ? 'Plate number' : 'Username or Staff ID'}
                 </label>
                 <input
                   id="login-id"
@@ -217,7 +230,13 @@ export const LoginView: React.FC<Props> = ({
                   autoComplete={isDriver ? 'off' : 'username'}
                   value={username}
                   onChange={(e) => handleUsernameChange(e.target.value)}
-                  placeholder={isDriver ? 'e.g. AKD179ER' : role === 'admin' ? 'admin' : 'e.g. ayo'}
+                  placeholder={
+                    isDriver
+                      ? 'e.g. AKD179ER'
+                      : role === 'admin'
+                        ? 'admin, username, or Staff ID'
+                        : 'e.g. ayo or STF-0001'
+                  }
                   className="mt-1.5 w-full rounded-lg border border-[#cbd5e1] bg-white px-3.5 py-2.5 text-sm text-[#0f2238] outline-none transition focus:border-[#0f2238] focus:ring-2 focus:ring-[#0f2238]/10 min-h-[44px]"
                 />
               </div>

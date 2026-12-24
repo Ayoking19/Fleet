@@ -24,6 +24,7 @@ import {
   buildEnterpriseDashboard,
 } from './server/intelligence.ts';
 import type {
+  AdminRecord,
   ApprovedRouteRecord,
   DriverRecord,
   DurationPreset,
@@ -73,6 +74,95 @@ const same = (a: unknown, b: unknown) => crypto.timingSafeEqual(sha(String(a ?? 
 const findVehicle = (id: unknown) => state.vehicles.find((v) => v.id === Number(id));
 const findTrip = (id: unknown) => state.trips.find((t) => t.id === Number(id));
 const findUser = (id: unknown) => state.users.find((u) => u.id === Number(id));
+const findAdmin = (id: unknown) => state.admins.find((a) => a.id === Number(id));
+const getPrimaryAdmin = () => state.admins.find((a) => a.isPrimary || a.username === 'admin');
+const isPrimaryAdminRecord = (a: AdminRecord | undefined) => Boolean(a && (a.isPrimary || a.username === 'admin'));
+
+function isUsernameTaken(username: string, exclude?: { role: 'user' | 'admin'; id: number }): boolean {
+  const lower = username.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower === 'admin' && !(exclude?.role === 'admin' && exclude.id === 0)) return true;
+  if (state.users.some((u) => !(exclude?.role === 'user' && u.id === exclude.id) && u.username.toLowerCase() === lower)) {
+    return true;
+  }
+  if (state.admins.some((a) => !(exclude?.role === 'admin' && a.id === exclude.id) && a.username.toLowerCase() === lower)) {
+    return true;
+  }
+  return false;
+}
+
+function isStaffIdTaken(staffId: string, exclude?: { role: 'user' | 'admin'; id: number }): boolean {
+  const upper = staffId.trim().toUpperCase();
+  if (!upper) return false;
+  if (
+    state.users.some(
+      (u) => !(exclude?.role === 'user' && u.id === exclude.id) && (u.staffId || '').trim().toUpperCase() === upper,
+    )
+  ) {
+    return true;
+  }
+  if (
+    state.admins.some(
+      (a) => !(exclude?.role === 'admin' && a.id === exclude.id) && (a.staffId || '').trim().toUpperCase() === upper,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function publicUser(u: UserRecord, myId: number | null) {
+  return {
+    id: u.id,
+    name: u.name,
+    username: u.username,
+    type: 'user' as const,
+    staffId: u.staffId || '',
+    department: u.department || '',
+    region: u.region || '',
+    phone: u.phone || '',
+    email: u.email || '',
+    jobTitle: u.jobTitle || '',
+    active: u.active !== false,
+    createdAt: u.createdAt || null,
+    lastLoginAt: u.lastLoginAt || null,
+    userCategory: u.userCategory || 'Other Employees',
+    enterpriseRole: u.enterpriseRole || 'Employee / Requester',
+    sponsoredContractor: Boolean(u.sponsoredContractor),
+    policyAcceptedAt: u.policyAcceptedAt || null,
+    self: myId !== null && u.id === myId,
+  };
+}
+
+function publicAdmin(a: AdminRecord, myId: number | null) {
+  return {
+    id: a.id,
+    name: a.name,
+    username: a.username,
+    isPrimary: isPrimaryAdminRecord(a),
+    staffId: a.staffId || '',
+    department: a.department || '',
+    region: a.region || '',
+    phone: a.phone || '',
+    email: a.email || '',
+    jobTitle: a.jobTitle || '',
+    active: a.active !== false,
+    createdAt: a.createdAt || null,
+    lastLoginAt: a.lastLoginAt || null,
+    policyAcceptedAt: a.policyAcceptedAt || null,
+    promotedFromOfficial: Boolean(a.promotedFromOfficial),
+    self: myId !== null && a.id === myId,
+  };
+}
+
+function findDriverForVehicle(v: VehicleRecord) {
+  return state.drivers.find(
+    (x) =>
+      x.assignedVehicleId === v.id ||
+      (Boolean(v.driverName) && x.name.toLowerCase() === (v.driverName || '').toLowerCase()),
+  );
+}
+
 const stopsOf = (t: TripRecord) => (t.stops && t.stops.length ? t.stops : [t.destination]);
 const pointsOf = (t: TripRecord) => [t.origin, ...stopsOf(t)];
 const activeTrip = (vid: number) => state.trips.find((t) => t.vehicleId === vid && t.status === 'in_progress');
@@ -149,8 +239,12 @@ type Role = 'admin' | 'user' | 'driver';
 interface AuthedRequest extends Request {
   role: Role;
   user?: UserRecord;
+  admin?: AdminRecord;
   vehicle?: VehicleRecord;
 }
+
+const actorName = (req: AuthedRequest) =>
+  req.admin?.name || req.user?.name || req.vehicle?.driverName || req.vehicle?.plate || 'Administrator';
 
 function makeToken(role: Role, id: number): string {
   const body = `${role}.${id}.${Date.now() + 7 * 864e5}`;
@@ -178,11 +272,20 @@ function auth(...roles: Role[]) {
     if (verified.role === 'driver') {
       r.vehicle = findVehicle(verified.id);
       if (!r.vehicle) return res.status(401).json({ error: 'This vehicle account was removed.' });
-    } else if (verified.id !== 0) {
-      r.user = findUser(verified.id);
-      if (!r.user || (r.user.type || 'user') !== verified.role) {
-        return res.status(401).json({ error: 'This account was removed.' });
+    } else if (verified.role === 'admin') {
+      const a = verified.id === 0 ? getPrimaryAdmin() : findAdmin(verified.id);
+      if (!a) return res.status(401).json({ error: 'This administrator account was removed.' });
+      if (!isPrimaryAdminRecord(a) && a.active === false) {
+        return res.status(401).json({ error: 'This administrator account has been deactivated.' });
       }
+      r.admin = a;
+    } else {
+      const u = findUser(verified.id);
+      if (!u) return res.status(401).json({ error: 'This account was removed.' });
+      if (u.active === false) {
+        return res.status(401).json({ error: 'This official account has been deactivated.' });
+      }
+      r.user = u;
     }
     next();
   };
@@ -298,30 +401,39 @@ app.get('/api/auth/me', (req, res) => {
   if (verified.role === 'driver') {
     const v = findVehicle(verified.id);
     if (!v) return res.status(401).json({ error: 'Removed' });
-    const d = state.drivers.find((x) => x.assignedVehicleId === v.id || x.name.toLowerCase() === (v.driverName || '').toLowerCase());
+    const d = findDriverForVehicle(v);
     return res.json({
       role: 'driver',
       name: v.driverName || v.plate,
       plate: v.plate,
+      staffId: d?.staffId || '',
       vehicleId: v.id,
       policyAcceptedAt: d?.policyAcceptedAt || null,
     });
   }
-  if (verified.id === 0) {
+  if (verified.role === 'admin') {
+    const a = verified.id === 0 ? getPrimaryAdmin() : findAdmin(verified.id);
+    if (!a || (!isPrimaryAdminRecord(a) && a.active === false)) {
+      return res.status(401).json({ error: 'Removed' });
+    }
     return res.json({
       role: 'admin',
-      name: 'Administrator',
-      username: 'admin',
-      userId: null,
-      policyAcceptedAt: state.adminPolicyAcceptedAt || null,
+      name: a.name,
+      username: a.username,
+      staffId: a.staffId || '',
+      isPrimary: isPrimaryAdminRecord(a),
+      userId: a.id,
+      policyAcceptedAt: a.policyAcceptedAt || state.adminPolicyAcceptedAt || null,
     });
   }
   const u = findUser(verified.id);
-  if (!u) return res.status(401).json({ error: 'Removed' });
+  if (!u || u.active === false) return res.status(401).json({ error: 'Removed' });
   return res.json({
-    role: u.type || 'user',
+    role: 'user',
     name: u.name,
     username: u.username,
+    staffId: u.staffId || '',
+    isPrimary: false,
     userId: u.id,
     policyAcceptedAt: u.policyAcceptedAt || null,
   });
@@ -329,25 +441,89 @@ app.get('/api/auth/me', (req, res) => {
 
 app.post('/api/login', wrap((req, res) => {
   guard(req);
-  const username = text(req.body.username, 40).toLowerCase();
+  const identifier = text(req.body.username, 60);
+  const idLower = identifier.toLowerCase();
+  const idUpper = identifier.toUpperCase();
   const password = String(req.body.password ?? '').slice(0, 100);
   const chosenRole: Role = req.body.role === 'admin' ? 'admin' : 'user';
-  if (chosenRole === 'admin' && username === 'admin' && same(password, ADMIN_PASSWORD)) {
-    const token = makeToken('admin', 0);
+
+  if (chosenRole === 'admin') {
+    // Primary admin (username === "admin") strictly authenticates with ADMIN_PASSWORD only.
+    if (idLower === 'admin') {
+      if (!same(password, ADMIN_PASSWORD)) {
+        wrong(req);
+        throw fail(401, 'Wrong username, Staff ID, or password.');
+      }
+      const primary = getPrimaryAdmin();
+      if (primary) {
+        primary.lastLoginAt = Date.now();
+        save();
+      }
+      const token = makeToken('admin', 0);
+      setSessionCookie(req, res, token);
+      logAudit(primary?.name || 'Administrator', 'admin', 'Auth', 'LOGIN', `${primary?.name || 'Administrator'} (admin) signed in.`);
+      return res.json({
+        token,
+        role: 'admin',
+        name: primary?.name || 'Administrator',
+        username: 'admin',
+        staffId: primary?.staffId || 'ADM-0001',
+        isPrimary: true,
+      });
+    }
+
+    // Newly created or promoted administrators authenticate by username OR Staff ID + password.
+    const a = state.admins.find(
+      (x) =>
+        !isPrimaryAdminRecord(x) &&
+        (x.username.toLowerCase() === idLower || (Boolean(x.staffId) && x.staffId.toUpperCase() === idUpper)),
+    );
+    if (!a || !a.hash || !same(hashPassword(password, a.salt), a.hash)) {
+      wrong(req);
+      throw fail(401, 'Wrong username, Staff ID, or password.');
+    }
+    if (a.active === false) {
+      throw fail(403, 'This administrator account has been deactivated. Contact the primary administrator.');
+    }
+    a.lastLoginAt = Date.now();
+    save();
+    const token = makeToken('admin', a.id);
     setSessionCookie(req, res, token);
-    logAudit('Administrator', 'admin', 'Auth', 'LOGIN', 'Administrator signed in.');
-    return res.json({ token, role: 'admin', name: 'Administrator' });
+    logAudit(a.name, 'admin', 'Auth', 'LOGIN', `${a.name} (${a.username}) signed in as Administrator.`);
+    return res.json({
+      token,
+      role: 'admin',
+      name: a.name,
+      username: a.username,
+      staffId: a.staffId || '',
+      isPrimary: false,
+    });
   }
-  const u = state.users.find((x) => x.username === username);
-  if (!u || (u.type || 'user') !== chosenRole || !same(hashPassword(password, u.salt), u.hash)) {
+
+  // Officials authenticate by username OR Staff ID + password.
+  const u = state.users.find(
+    (x) => x.username.toLowerCase() === idLower || (Boolean(x.staffId) && (x.staffId || '').toUpperCase() === idUpper),
+  );
+  if (!u || !same(hashPassword(password, u.salt), u.hash)) {
     wrong(req);
-    throw fail(401, 'Wrong username or password.');
+    throw fail(401, 'Wrong username, Staff ID, or password.');
   }
-  const role: Role = u.type || 'user';
-  const token = makeToken(role, u.id);
+  if (u.active === false) {
+    throw fail(403, 'This official account has been deactivated. Contact an administrator.');
+  }
+  u.lastLoginAt = Date.now();
+  save();
+  const token = makeToken('user', u.id);
   setSessionCookie(req, res, token);
-  logAudit(u.name, role, 'Auth', 'LOGIN', `${u.name} (${u.username}) signed in.`);
-  res.json({ token, role, name: u.name });
+  logAudit(u.name, 'user', 'Auth', 'LOGIN', `${u.name} (${u.username}) signed in.`);
+  res.json({
+    token,
+    role: 'user',
+    name: u.name,
+    username: u.username,
+    staffId: u.staffId || '',
+    isPrimary: false,
+  });
 }));
 
 app.post('/api/driver/login', wrap((req, res) => {
@@ -358,6 +534,11 @@ app.post('/api/driver/login', wrap((req, res) => {
     wrong(req);
     throw fail(401, 'Wrong plate number or PIN.');
   }
+  const d = findDriverForVehicle(v);
+  if (d) {
+    d.lastLoginAt = Date.now();
+    save();
+  }
   const token = makeToken('driver', v.id);
   setSessionCookie(req, res, token);
   res.json({ token, role: 'driver', plate: v.plate, name: v.driverName || v.plate, vehicleId: v.id });
@@ -367,6 +548,127 @@ app.post('/api/logout', (req, res) => {
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
+
+// ---------- role-aware profile endpoints ----------
+app.get('/api/profile', auth('admin', 'user', 'driver'), wrap((req, res) => {
+  if (req.role === 'admin' && req.admin) {
+    const a = req.admin;
+    return res.json({
+      role: 'admin',
+      canEdit: true,
+      isPrimary: isPrimaryAdminRecord(a),
+      id: a.id,
+      name: a.name,
+      username: a.username,
+      staffId: a.staffId || '',
+      department: a.department || '',
+      region: a.region || '',
+      phone: a.phone || '',
+      email: a.email || '',
+      jobTitle: a.jobTitle || '',
+      active: a.active !== false,
+      createdAt: a.createdAt || null,
+      lastLoginAt: a.lastLoginAt || null,
+      policyAcceptedAt: a.policyAcceptedAt || state.adminPolicyAcceptedAt || null,
+    });
+  }
+  if (req.role === 'user' && req.user) {
+    const u = req.user;
+    return res.json({
+      role: 'user',
+      canEdit: false,
+      isPrimary: false,
+      id: u.id,
+      name: u.name,
+      username: u.username,
+      staffId: u.staffId || '',
+      department: u.department || '',
+      region: u.region || '',
+      phone: u.phone || '',
+      email: u.email || '',
+      jobTitle: u.jobTitle || '',
+      active: u.active !== false,
+      createdAt: u.createdAt || null,
+      lastLoginAt: u.lastLoginAt || null,
+      policyAcceptedAt: u.policyAcceptedAt || null,
+      userCategory: u.userCategory || 'Other Employees',
+      enterpriseRole: u.enterpriseRole || 'Employee / Requester',
+      sponsoredContractor: Boolean(u.sponsoredContractor),
+    });
+  }
+  const v = req.vehicle!;
+  const d = findDriverForVehicle(v);
+  return res.json({
+    role: 'driver',
+    canEdit: false,
+    id: d?.id ?? v.id,
+    name: d?.name || v.driverName || v.plate,
+    staffId: d?.staffId || '',
+    phone: d?.phone || v.driverPhone || '',
+    email: d?.email || '',
+    department: v.department || '',
+    region: v.region || '',
+    plate: v.plate,
+    vehicleName: v.name,
+    seats: v.seats,
+    employment: d?.employment || '',
+    licenceNumber: d?.licenceNumber || '',
+    licenceCategory: d?.licenceCategory || '',
+    licenceExpiry: d?.licenceExpiry || '',
+    yearsExperience: d?.yearsExperience ?? 0,
+    certified: d?.certified ?? false,
+    defensiveTrainingDate: d?.defensiveTrainingDate || '',
+    availability: d?.availability || '',
+    punctualityScore: d?.punctualityScore ?? null,
+    fuelEfficiencyScore: d?.fuelEfficiencyScore ?? null,
+    conductScore: d?.conductScore ?? null,
+    accidentCount: d?.accidentCount ?? 0,
+    violationCount: d?.violationCount ?? 0,
+    address: d?.address || '',
+    emergencyContact: d?.emergencyContact || '',
+    notes: d?.notes || '',
+    lastLoginAt: d?.lastLoginAt || null,
+    policyAcceptedAt: d?.policyAcceptedAt || null,
+  });
+}));
+
+app.put('/api/profile', auth('admin', 'user', 'driver'), wrap((req, res) => {
+  if (req.role !== 'admin' || !req.admin) {
+    throw fail(403, 'Only administrators can edit profiles.');
+  }
+  const a = req.admin;
+  if (req.body.name !== undefined) {
+    const nextName = text(req.body.name, 60);
+    if (!nextName) throw fail(400, 'Enter a valid full name.');
+    a.name = nextName;
+  }
+  if (req.body.staffId !== undefined) {
+    const nextStaffId = text(req.body.staffId, 30);
+    if (nextStaffId && isStaffIdTaken(nextStaffId, { role: 'admin', id: a.id })) {
+      throw fail(409, 'That Staff ID is already assigned to another account.');
+    }
+    a.staffId = nextStaffId;
+  }
+  if (req.body.department !== undefined) a.department = text(req.body.department, 60);
+  if (req.body.region !== undefined) a.region = text(req.body.region, 60);
+  if (req.body.phone !== undefined) a.phone = text(req.body.phone, 30);
+  if (req.body.email !== undefined) a.email = text(req.body.email, 100);
+  if (req.body.jobTitle !== undefined) a.jobTitle = text(req.body.jobTitle, 60);
+  if (req.body.newPassword !== undefined && String(req.body.newPassword) !== '') {
+    if (isPrimaryAdminRecord(a)) {
+      throw fail(400, 'The primary admin password is controlled by ADMIN_PASSWORD on the server.');
+    }
+    const pw = String(req.body.newPassword);
+    if (pw.length < 8 || pw.length > 100) {
+      throw fail(400, 'New password must be 8 to 100 characters.');
+    }
+    a.salt = crypto.randomBytes(16).toString('hex');
+    a.hash = hashPassword(pw, a.salt);
+  }
+  logAudit(a.name, 'admin', 'Profile', 'UPDATE', `${a.name} (${a.username}) updated their administrator profile.`);
+  save();
+  res.json({ ok: true, name: a.name, staffId: a.staffId });
+}));
 
 // ---------- trip progress & vehicle presentation ----------
 function publicTrip(t: TripRecord) {
@@ -503,9 +805,12 @@ const adminOnly = (req: Request, res: Response, next: NextFunction) =>
 
 admin.get('/fleet', wrap(async (req, res) => {
   const all = await Promise.all(state.vehicles.map(describe));
-  const myId = req.user?.id ?? null;
-  const show = (t: TripRecord) => ({ ...publicTrip(t), mine: (t.userId ?? null) === myId });
-  const name = req.user?.name ?? 'Administrator';
+  const myId = req.role === 'admin' ? (req.admin?.id ?? 0) : (req.user?.id ?? null);
+  const show = (t: TripRecord) => ({
+    ...publicTrip(t),
+    mine: req.role === 'admin' && myId === 0 ? (t.userId == null || t.userId === 0) : (t.userId ?? null) === myId,
+  });
+  const name = actorName(req);
   const pendingCount = state.trips.filter((t) => t.status === 'requested').length;
 
   if (req.role === 'admin') {
@@ -515,20 +820,8 @@ admin.get('/fleet', wrap(async (req, res) => {
       pendingCount,
       vehicles: all,
       trips: state.trips.slice(-250).reverse().map(show),
-      users: state.users.map((u) => ({
-        id: u.id,
-        name: u.name,
-        username: u.username,
-        type: u.type || 'user',
-        staffId: u.staffId || '',
-        department: u.department || '',
-        region: u.region || '',
-        userCategory: u.userCategory || 'Other Employees',
-        enterpriseRole: u.enterpriseRole || 'Employee / Requester',
-        sponsoredContractor: Boolean(u.sponsoredContractor),
-        policyAcceptedAt: u.policyAcceptedAt || null,
-        self: u.id === myId,
-      })),
+      users: state.users.map((u) => publicUser(u, null)),
+      admins: state.admins.map((a) => publicAdmin(a, myId)),
     });
   }
 
@@ -562,6 +855,7 @@ admin.get('/fleet', wrap(async (req, res) => {
     vehicles,
     trips: state.trips.filter((t) => t.userId === myId).slice(-150).reverse().map(show),
     users: [],
+    admins: [],
   });
 }));
 
@@ -575,8 +869,12 @@ admin.post('/users', adminOnly, wrap((req, res) => {
   if (password.length < 8 || password.length > 100) {
     throw fail(400, 'Password must be 8 to 100 characters.');
   }
-  if (username === 'admin' || state.users.some((u) => u.username === username)) {
-    throw fail(409, 'That username is taken.');
+  if (isUsernameTaken(username)) {
+    throw fail(409, 'That username is already taken.');
+  }
+  const staffId = text(req.body.staffId, 30) || `STF-${String(state.nextId).padStart(4, '0')}`;
+  if (isStaffIdTaken(staffId)) {
+    throw fail(409, 'That Staff ID is already assigned to another account.');
   }
   const salt = crypto.randomBytes(16).toString('hex');
   const u: UserRecord = {
@@ -586,15 +884,20 @@ admin.post('/users', adminOnly, wrap((req, res) => {
     username,
     salt,
     hash: hashPassword(password, salt),
-    staffId: text(req.body.staffId, 30) || `STF-${String(state.nextId).padStart(4, '0')}`,
+    staffId,
     department: text(req.body.department, 60) || 'Operations',
     region: text(req.body.region, 60) || 'Lagos Region',
+    phone: text(req.body.phone, 30),
+    email: text(req.body.email, 100),
+    jobTitle: text(req.body.jobTitle, 60),
+    active: true,
+    createdAt: Date.now(),
     userCategory: (text(req.body.userCategory, 40) as UserRecord['userCategory']) || 'Other Employees',
     enterpriseRole: (text(req.body.enterpriseRole, 40) as UserRecord['enterpriseRole']) || 'Employee / Requester',
     sponsoredContractor: Boolean(req.body.sponsoredContractor),
   };
   state.users.push(u);
-  logAudit(req.user?.name || 'Administrator', req.role, 'Users', 'CREATE', `Added official ${u.name} (${u.username}) — ${u.userCategory}.`);
+  logAudit(actorName(req), req.role, 'Users', 'CREATE', `Added official ${u.name} (${u.username}, ${u.staffId}) — ${u.userCategory}.`);
   save();
   res.json({ ok: true, id: u.id });
 }));
@@ -603,13 +906,31 @@ admin.put('/users/:id', adminOnly, wrap((req, res) => {
   const u = findUser(req.params.id);
   if (!u) throw fail(404, 'User not found.');
   if (req.body.name !== undefined) u.name = text(req.body.name, 60) || u.name;
-  if (req.body.staffId !== undefined) u.staffId = text(req.body.staffId, 30);
+  if (req.body.staffId !== undefined) {
+    const nextStaffId = text(req.body.staffId, 30);
+    if (nextStaffId && isStaffIdTaken(nextStaffId, { role: 'user', id: u.id })) {
+      throw fail(409, 'That Staff ID is already assigned to another account.');
+    }
+    u.staffId = nextStaffId;
+  }
   if (req.body.department !== undefined) u.department = text(req.body.department, 60);
   if (req.body.region !== undefined) u.region = text(req.body.region, 60);
+  if (req.body.phone !== undefined) u.phone = text(req.body.phone, 30);
+  if (req.body.email !== undefined) u.email = text(req.body.email, 100);
+  if (req.body.jobTitle !== undefined) u.jobTitle = text(req.body.jobTitle, 60);
+  if (req.body.active !== undefined) u.active = Boolean(req.body.active);
   if (req.body.userCategory !== undefined) u.userCategory = text(req.body.userCategory, 40) as UserRecord['userCategory'];
   if (req.body.enterpriseRole !== undefined) u.enterpriseRole = text(req.body.enterpriseRole, 40) as UserRecord['enterpriseRole'];
   if (req.body.sponsoredContractor !== undefined) u.sponsoredContractor = Boolean(req.body.sponsoredContractor);
-  logAudit(req.user?.name || 'Administrator', req.role, 'Users', 'UPDATE', `Updated official ${u.name} (${u.username}) profile/eligibility.`);
+  const nextPw = String(req.body.newPassword ?? req.body.password ?? '');
+  if (nextPw) {
+    if (nextPw.length < 8 || nextPw.length > 100) {
+      throw fail(400, 'New password must be 8 to 100 characters.');
+    }
+    u.salt = crypto.randomBytes(16).toString('hex');
+    u.hash = hashPassword(nextPw, u.salt);
+  }
+  logAudit(actorName(req), req.role, 'Users', 'UPDATE', `Updated official ${u.name} (${u.username}) profile/eligibility.`);
   save();
   res.json({ ok: true });
 }));
@@ -617,11 +938,200 @@ admin.put('/users/:id', adminOnly, wrap((req, res) => {
 admin.delete('/users/:id', adminOnly, wrap((req, res) => {
   const u = findUser(req.params.id);
   if (!u) throw fail(404, 'User not found.');
-  if (u.id === req.user?.id) throw fail(409, 'You cannot remove your own account.');
   state.users.splice(state.users.indexOf(u), 1);
-  logAudit(req.user?.name || 'Administrator', req.role, 'Users', 'DELETE', `Removed official ${u.name} (${u.username}).`);
+  logAudit(actorName(req), req.role, 'Users', 'DELETE', `Removed official ${u.name} (${u.username}).`);
   save();
   res.json({ ok: true });
+}));
+
+admin.post('/users/:id/promote', adminOnly, wrap((req, res) => {
+  const u = findUser(req.params.id);
+  if (!u) throw fail(404, 'Official not found.');
+  if (u.username.toLowerCase() === 'admin') {
+    throw fail(409, 'The reserved username "admin" cannot be used for a promoted account.');
+  }
+  if (state.admins.some((a) => a.username.toLowerCase() === u.username.toLowerCase())) {
+    throw fail(409, 'An administrator with that username already exists.');
+  }
+  state.users.splice(state.users.indexOf(u), 1);
+  const promoted: AdminRecord = {
+    id: u.id,
+    name: u.name,
+    username: u.username,
+    salt: u.salt,
+    hash: u.hash,
+    isPrimary: false,
+    staffId: u.staffId || `ADM-${String(u.id).padStart(4, '0')}`,
+    department: u.department || 'Transport & Fleet',
+    region: u.region || 'Lagos Region',
+    phone: u.phone || '',
+    email: u.email || '',
+    jobTitle: u.jobTitle || 'Fleet Administrator',
+    active: u.active !== false,
+    createdAt: u.createdAt || Date.now(),
+    lastLoginAt: u.lastLoginAt,
+    policyAcceptedAt: u.policyAcceptedAt,
+    promotedFromOfficial: true,
+  };
+  state.admins.push(promoted);
+  logAudit(
+    actorName(req),
+    req.role,
+    'Administrators',
+    'PROMOTE',
+    `Promoted official ${promoted.name} (${promoted.username}, ${promoted.staffId}) to Administrator.`,
+  );
+  save();
+  res.json({ ok: true, id: promoted.id });
+}));
+
+// ---------- administrator management ----------
+admin.get('/admins', adminOnly, wrap((req, res) => {
+  const myId = req.admin?.id ?? 0;
+  res.json(state.admins.map((a) => publicAdmin(a, myId)));
+}));
+
+admin.post('/admins', adminOnly, wrap((req, res) => {
+  const name = text(req.body.name, 60);
+  const username = text(req.body.username, 40).toLowerCase();
+  const password = String(req.body.password ?? '');
+  if (!name || !/^[a-z0-9._-]{3,}$/.test(username)) {
+    throw fail(400, 'Enter a name, and a username of 3+ letters or numbers.');
+  }
+  if (username === 'admin') {
+    throw fail(409, 'The username "admin" is reserved for the primary administrator.');
+  }
+  if (isUsernameTaken(username)) {
+    throw fail(409, 'That username is already taken.');
+  }
+  if (password.length < 8 || password.length > 100) {
+    throw fail(400, 'Password must be 8 to 100 characters.');
+  }
+  const staffId = text(req.body.staffId, 30) || `ADM-${String(state.nextId).padStart(4, '0')}`;
+  if (isStaffIdTaken(staffId)) {
+    throw fail(409, 'That Staff ID is already assigned to another account.');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const a: AdminRecord = {
+    id: newId(),
+    name,
+    username,
+    salt,
+    hash: hashPassword(password, salt),
+    isPrimary: false,
+    staffId,
+    department: text(req.body.department, 60) || 'Transport & Fleet',
+    region: text(req.body.region, 60) || 'Head Office',
+    phone: text(req.body.phone, 30),
+    email: text(req.body.email, 100),
+    jobTitle: text(req.body.jobTitle, 60) || 'Fleet Administrator',
+    active: true,
+    createdAt: Date.now(),
+  };
+  state.admins.push(a);
+  logAudit(actorName(req), req.role, 'Administrators', 'CREATE', `Added administrator ${a.name} (${a.username}, ${a.staffId}).`);
+  save();
+  res.json({ ok: true, id: a.id });
+}));
+
+admin.put('/admins/:id', adminOnly, wrap((req, res) => {
+  const a = findAdmin(req.params.id);
+  if (!a) throw fail(404, 'Administrator not found.');
+  const isPrimary = isPrimaryAdminRecord(a);
+  if (req.body.name !== undefined) a.name = text(req.body.name, 60) || a.name;
+  if (req.body.staffId !== undefined) {
+    const nextStaffId = text(req.body.staffId, 30);
+    if (nextStaffId && isStaffIdTaken(nextStaffId, { role: 'admin', id: a.id })) {
+      throw fail(409, 'That Staff ID is already assigned to another account.');
+    }
+    a.staffId = nextStaffId;
+  }
+  if (req.body.department !== undefined) a.department = text(req.body.department, 60);
+  if (req.body.region !== undefined) a.region = text(req.body.region, 60);
+  if (req.body.phone !== undefined) a.phone = text(req.body.phone, 30);
+  if (req.body.email !== undefined) a.email = text(req.body.email, 100);
+  if (req.body.jobTitle !== undefined) a.jobTitle = text(req.body.jobTitle, 60);
+  if (req.body.active !== undefined) {
+    if (isPrimary && !req.body.active) {
+      throw fail(409, 'The primary administrator cannot be deactivated.');
+    }
+    if (a.id === req.admin?.id && !req.body.active) {
+      throw fail(409, 'You cannot deactivate your own account.');
+    }
+    a.active = Boolean(req.body.active);
+  }
+  const nextPw = String(req.body.newPassword ?? req.body.password ?? '');
+  if (nextPw) {
+    if (isPrimary) {
+      throw fail(400, 'The primary admin password is controlled by ADMIN_PASSWORD on the server.');
+    }
+    if (nextPw.length < 8 || nextPw.length > 100) {
+      throw fail(400, 'New password must be 8 to 100 characters.');
+    }
+    a.salt = crypto.randomBytes(16).toString('hex');
+    a.hash = hashPassword(nextPw, a.salt);
+  }
+  logAudit(actorName(req), req.role, 'Administrators', 'UPDATE', `Updated administrator ${a.name} (${a.username}).`);
+  save();
+  res.json({ ok: true });
+}));
+
+admin.delete('/admins/:id', adminOnly, wrap((req, res) => {
+  const a = findAdmin(req.params.id);
+  if (!a) throw fail(404, 'Administrator not found.');
+  if (isPrimaryAdminRecord(a)) {
+    throw fail(409, 'The primary administrator account cannot be removed.');
+  }
+  if (a.id === req.admin?.id) {
+    throw fail(409, 'You cannot remove your own administrator account.');
+  }
+  state.admins.splice(state.admins.indexOf(a), 1);
+  logAudit(actorName(req), req.role, 'Administrators', 'DELETE', `Removed administrator ${a.name} (${a.username}).`);
+  save();
+  res.json({ ok: true });
+}));
+
+admin.post('/admins/:id/demote', adminOnly, wrap((req, res) => {
+  const a = findAdmin(req.params.id);
+  if (!a) throw fail(404, 'Administrator not found.');
+  if (isPrimaryAdminRecord(a)) {
+    throw fail(409, 'The primary administrator cannot be demoted to an official.');
+  }
+  if (a.id === req.admin?.id) {
+    throw fail(409, 'You cannot demote your own administrator account.');
+  }
+  state.admins.splice(state.admins.indexOf(a), 1);
+  const demoted: UserRecord = {
+    id: a.id,
+    type: 'user',
+    name: a.name,
+    username: a.username,
+    salt: a.salt,
+    hash: a.hash,
+    staffId: a.staffId || `STF-${String(a.id).padStart(4, '0')}`,
+    department: a.department || 'Operations',
+    region: a.region || 'Lagos Region',
+    phone: a.phone || '',
+    email: a.email || '',
+    jobTitle: a.jobTitle || '',
+    active: a.active !== false,
+    createdAt: a.createdAt || Date.now(),
+    lastLoginAt: a.lastLoginAt,
+    policyAcceptedAt: a.policyAcceptedAt,
+    userCategory: 'Other Employees',
+    enterpriseRole: 'Employee / Requester',
+    sponsoredContractor: false,
+  };
+  state.users.push(demoted);
+  logAudit(
+    actorName(req),
+    req.role,
+    'Administrators',
+    'DEMOTE',
+    `Demoted administrator ${demoted.name} (${demoted.username}, ${demoted.staffId}) back to Official.`,
+  );
+  save();
+  res.json({ ok: true, id: demoted.id });
 }));
 
 admin.get('/suggest-places', wrap(async (req, res) => {
@@ -682,7 +1192,7 @@ admin.post('/vehicles', adminOnly, wrap((req, res) => {
     avgKmPerLitre: Math.max(1, Number(req.body.avgKmPerLitre) || 10),
   };
   state.vehicles.push(v);
-  logAudit(req.user?.name || 'Administrator', req.role, 'Vehicles', 'CREATE', `Registered ${v.plate} (${v.fleetId}, ${v.category}).`);
+  logAudit(actorName(req), req.role, 'Vehicles', 'CREATE', `Registered ${v.plate} (${v.fleetId}, ${v.category}).`);
   save();
   res.json({ id: v.id });
 }));
@@ -715,7 +1225,7 @@ admin.put('/vehicles/:id', adminOnly, wrap((req, res) => {
   if (req.body.fuelType !== undefined) v.fuelType = text(req.body.fuelType, 20) as VehicleRecord['fuelType'];
   if (req.body.tankLitres !== undefined) v.tankLitres = Math.max(10, Number(req.body.tankLitres) || 55);
   if (req.body.avgKmPerLitre !== undefined) v.avgKmPerLitre = Math.max(1, Number(req.body.avgKmPerLitre) || 10);
-  logAudit(req.user?.name || 'Administrator', req.role, 'Vehicles', 'UPDATE', `Updated ${v.plate} (status: ${v.availability}, odometer: ${v.currentOdometer} km).`);
+  logAudit(actorName(req), req.role, 'Vehicles', 'UPDATE', `Updated ${v.plate} (status: ${v.availability}, odometer: ${v.currentOdometer} km).`);
   save();
   res.json({ ok: true });
 }));
@@ -727,7 +1237,7 @@ admin.delete('/vehicles/:id', adminOnly, wrap((req, res) => {
     throw fail(409, "Cancel or complete this vehicle's trips first.");
   }
   state.vehicles.splice(state.vehicles.indexOf(v), 1);
-  logAudit(req.user?.name || 'Administrator', req.role, 'Vehicles', 'DELETE', `Removed ${v.plate}.`);
+  logAudit(actorName(req), req.role, 'Vehicles', 'DELETE', `Removed ${v.plate}.`);
   save();
   res.json({ ok: true });
 }));
@@ -864,15 +1374,15 @@ admin.post('/trips', wrap(async (req, res) => {
     durationPreset: win.durationPreset,
     durationHours: win.durationHours,
     expectedEndAt: win.expectedEndAt,
-    userId: req.user?.id ?? null,
-    requestedBy: req.user?.name ?? 'Administrator',
+    userId: req.role === 'admin' ? (req.admin?.id ?? null) : (req.user?.id ?? null),
+    requestedBy: actorName(req),
     totalKm: r.km,
     status: req.role === 'admin' ? 'booked' : 'requested',
     createdAt: Date.now(),
     path: [],
     // Enterprise Modules 5 & 7
-    staffId: text(req.body.staffId, 30) || req.user?.staffId || '',
-    department: text(req.body.department, 60) || req.user?.department || v.department || 'Operations',
+    staffId: text(req.body.staffId, 30) || req.admin?.staffId || req.user?.staffId || '',
+    department: text(req.body.department, 60) || req.admin?.department || req.user?.department || v.department || 'Operations',
     purpose: text(req.body.purpose, 120),
     justification: text(req.body.justification, 300),
     vehicleCategory: (text(req.body.vehicleCategory, 20) as VehicleCategory | '') || v.category || '',
@@ -886,13 +1396,13 @@ admin.post('/trips', wrap(async (req, res) => {
     approvals: rule.levels.map((lvl) => ({
       level: lvl,
       status: req.role === 'admin' ? 'approved' : 'pending',
-      ...(req.role === 'admin' ? { by: 'Administrator', at: Date.now(), reason: 'Booked directly by transport office' } : {}),
+      ...(req.role === 'admin' ? { by: actorName(req), at: Date.now(), reason: 'Booked directly by transport office' } : {}),
     })),
     approvedRouteId: req.body.approvedRouteId ? Number(req.body.approvedRouteId) : undefined,
   };
   state.trips.push(trip);
   logAudit(
-    req.user?.name || 'Administrator',
+    actorName(req),
     req.role,
     'Bookings',
     'CREATE',
@@ -940,7 +1450,7 @@ admin.post('/trips/:id/dispatch', adminOnly, wrap((req, res) => {
   trip.dispatchChecklist = {
     tripCode,
     dispatchedAt: Date.now(),
-    dispatchedBy: req.user?.name || 'Administrator',
+    dispatchedBy: actorName(req),
     openingOdometer,
     fuelLevelPct: Math.min(100, Math.max(0, Number(req.body.fuelLevelPct ?? 50))),
     regConfirmed: Boolean(req.body.regConfirmed),
@@ -955,7 +1465,7 @@ admin.post('/trips/:id/dispatch', adminOnly, wrap((req, res) => {
   v.currentOdometer = Math.max(v.currentOdometer || 0, openingOdometer);
   v.availability = 'On Trip';
   startTrip(trip);
-  logAudit(req.user?.name || 'Administrator', req.role, 'Dispatch', 'DISPATCH', `Dispatched ${tripCode} (${v.plate}) at ${openingOdometer} km.`);
+  logAudit(actorName(req), req.role, 'Dispatch', 'DISPATCH', `Dispatched ${tripCode} (${v.plate}) at ${openingOdometer} km.`);
   res.json({ ok: true, tripCode });
 }));
 
@@ -998,7 +1508,7 @@ admin.post('/trips/:id/return', adminOnly, wrap((req, res) => {
     issueNotes: text(req.body.issueNotes, 300),
     extraExpenses: Math.max(0, Number(req.body.extraExpenses) || 0),
     driverConfirmed: Boolean(req.body.driverConfirmed),
-    verifiedBy: verifyClose ? req.user?.name || 'Administrator' : undefined,
+    verifiedBy: verifyClose ? actorName(req) : undefined,
     verifiedAt: verifyClose ? Date.now() : undefined,
     discrepancyFlag: discrepancy,
     discrepancyReason: trip.reconciliationFlag,
@@ -1012,10 +1522,10 @@ admin.post('/trips/:id/return', adminOnly, wrap((req, res) => {
   if (verifyClose || !discrepancy) {
     if (v.availability === 'On Trip') v.availability = 'Available';
     endTrip(trip, 'completed');
-    logAudit(req.user?.name || 'Administrator', req.role, 'Return', 'CLOSE', `Closed ${trip.tripCode || `#${trip.id}`} (${v.plate}, ${odoKm} km logged).`);
+    logAudit(actorName(req), req.role, 'Return', 'CLOSE', `Closed ${trip.tripCode || `#${trip.id}`} (${v.plate}, ${odoKm} km logged).`);
     res.json({ ok: true, closed: true, discrepancy, flag: trip.reconciliationFlag });
   } else {
-    logAudit(req.user?.name || 'Administrator', req.role, 'Return', 'FLAG', `Flagged ${trip.tripCode || `#${trip.id}`} for mileage review: ${trip.reconciliationFlag}.`);
+    logAudit(actorName(req), req.role, 'Return', 'FLAG', `Flagged ${trip.tripCode || `#${trip.id}`} for mileage review: ${trip.reconciliationFlag}.`);
     save();
     res.json({ ok: true, closed: false, discrepancy, flag: trip.reconciliationFlag });
   }
@@ -1037,7 +1547,7 @@ admin.post('/trips/:id/rate', wrap((req, res) => {
   const punctuality = clampStar(req.body.punctuality, stars);
   const conduct = clampStar(req.body.conduct, stars);
   const comment = text(req.body.comment, 300);
-  const actor = req.user?.name || 'Administrator';
+  const actor = actorName(req);
   const wasRated = Boolean(trip.driverRating);
 
   trip.driverRating = {
@@ -1089,8 +1599,9 @@ admin.post('/trips/:id/:action', wrap(async (req, res) => {
 
   if (action === 'approve' || action === 'reject') {
     if (trip.status !== 'requested') throw fail(409, 'This request was already handled.');
-    // Prevent self-approval by non-system-admin users
-    if (req.user?.id && trip.userId === req.user.id) {
+    // Prevent self-approval by non-primary admins (e.g. promoted officials)
+    const myApproverId = req.admin?.id ?? req.user?.id ?? null;
+    if (myApproverId !== null && myApproverId !== 0 && trip.userId === myApproverId) {
       throw fail(403, 'You cannot approve or reject your own trip request.');
     }
     const reason = text(req.body.reason, 250);
@@ -1113,14 +1624,14 @@ admin.post('/trips/:id/:action', wrap(async (req, res) => {
     if (Array.isArray(trip.approvals)) {
       trip.approvals = trip.approvals.map((step) =>
         step.status === 'pending'
-          ? { ...step, status: action === 'approve' ? 'approved' : 'rejected', by: req.user?.name || 'Administrator', reason, at: Date.now() }
+          ? { ...step, status: action === 'approve' ? 'approved' : 'rejected', by: actorName(req), reason, at: Date.now() }
           : step,
       );
     }
     trip.status = action === 'approve' ? 'booked' : 'rejected';
     if (action === 'reject') trip.completedAt = Date.now();
     logAudit(
-      req.user?.name || 'Administrator',
+      actorName(req),
       req.role,
       'Approvals',
       action.toUpperCase(),
@@ -1131,7 +1642,7 @@ admin.post('/trips/:id/:action', wrap(async (req, res) => {
     const v = findVehicle(trip.vehicleId);
     if (v) v.availability = 'On Trip';
     startTrip(trip);
-    logAudit(req.user?.name || 'Administrator', req.role, 'Dispatch', 'START', `Started Trip #${trip.id}.`);
+    logAudit(actorName(req), req.role, 'Dispatch', 'START', `Started Trip #${trip.id}.`);
   } else if (action === 'checkoff') {
     if (trip.status === 'booked') startTrip(trip);
     if (trip.status !== 'in_progress') throw fail(409, 'This trip is not active.');
@@ -1150,7 +1661,7 @@ admin.post('/trips/:id/:action', wrap(async (req, res) => {
     const v = findVehicle(trip.vehicleId);
     if (v && v.availability === 'On Trip' && activeTrip(v.id)?.id === trip.id) v.availability = 'Available';
     endTrip(trip, 'cancelled');
-    logAudit(req.user?.name || 'Administrator', req.role, 'Trips', 'CANCEL', `Cancelled Trip #${trip.id}.`);
+    logAudit(actorName(req), req.role, 'Trips', 'CANCEL', `Cancelled Trip #${trip.id}.`);
   } else {
     throw fail(404, 'Unknown action.');
   }
@@ -1400,11 +1911,10 @@ const enterprise = express.Router();
 // Vehicle Usage Policy (accessible to admin, official, and driver)
 enterprise.get('/policy', auth('admin', 'user', 'driver'), wrap((req, res) => {
   let acceptedAt: number | null = null;
-  if (req.role === 'admin') acceptedAt = state.adminPolicyAcceptedAt || null;
+  if (req.role === 'admin') acceptedAt = req.admin?.policyAcceptedAt || state.adminPolicyAcceptedAt || null;
   else if (req.role === 'user') acceptedAt = req.user?.policyAcceptedAt || null;
   else if (req.role === 'driver') {
-    const v = req.vehicle!;
-    const d = state.drivers.find((x) => x.assignedVehicleId === v.id || x.name.toLowerCase() === (v.driverName || '').toLowerCase());
+    const d = findDriverForVehicle(req.vehicle!);
     acceptedAt = d?.policyAcceptedAt || null;
   }
   res.json({ items: POLICY_ITEMS, acceptedAt, company: COMPANY });
@@ -1412,16 +1922,14 @@ enterprise.get('/policy', auth('admin', 'user', 'driver'), wrap((req, res) => {
 
 enterprise.post('/policy/accept', auth('admin', 'user', 'driver'), wrap((req, res) => {
   const now = Date.now();
-  let actor = 'Administrator';
-  if (req.role === 'admin') {
-    state.adminPolicyAcceptedAt = now;
+  const actor = actorName(req);
+  if (req.role === 'admin' && req.admin) {
+    req.admin.policyAcceptedAt = now;
+    if (isPrimaryAdminRecord(req.admin)) state.adminPolicyAcceptedAt = now;
   } else if (req.role === 'user' && req.user) {
     req.user.policyAcceptedAt = now;
-    actor = req.user.name;
   } else if (req.role === 'driver' && req.vehicle) {
-    const v = req.vehicle;
-    actor = v.driverName || v.plate;
-    const d = state.drivers.find((x) => x.assignedVehicleId === v.id || x.name.toLowerCase() === (v.driverName || '').toLowerCase());
+    const d = findDriverForVehicle(req.vehicle);
     if (d) d.policyAcceptedAt = now;
   }
   logAudit(actor, req.role, 'Policy', 'ACCEPT', `${actor} digitally acknowledged the Vehicle Usage Policy.`);
@@ -1447,7 +1955,7 @@ enterprise.post('/incidents', auth('admin', 'user', 'driver'), wrap((req, res) =
     evidenceNotes: text(req.body.evidenceNotes, 300),
     status: 'open',
     resolutionNotes: '',
-    reportedBy: req.role === 'driver' ? req.vehicle!.driverName || req.vehicle!.plate : req.user?.name || 'Administrator',
+    reportedBy: actorName(req),
     reportedAt: Date.now(),
   };
   if (!inc.description) throw fail(400, 'Describe what happened.');
@@ -1532,9 +2040,13 @@ enterprise.post('/drivers', wrap((req, res) => {
     fuelEfficiencyScore: Math.min(100, Math.max(0, Number(req.body.fuelEfficiencyScore ?? 88))),
     conductScore: Math.min(100, Math.max(0, Number(req.body.conductScore ?? 92))),
     assignedVehicleId: req.body.assignedVehicleId ? Number(req.body.assignedVehicleId) : null,
+    email: text(req.body.email, 100),
+    address: text(req.body.address, 200),
+    emergencyContact: text(req.body.emergencyContact, 120),
+    notes: text(req.body.notes, 300),
   };
   state.drivers.push(d);
-  logAudit('Administrator', 'admin', 'Drivers', 'CREATE', `Added driver ${d.name} (${d.staffId}).`);
+  logAudit(actorName(req), 'admin', 'Drivers', 'CREATE', `Added driver ${d.name} (${d.staffId}).`);
   save();
   res.json({ ok: true, id: d.id });
 }));
@@ -1543,7 +2055,12 @@ enterprise.put('/drivers/:id', wrap((req, res) => {
   const d = state.drivers.find((x) => x.id === Number(req.params.id));
   if (!d) throw fail(404, 'Driver not found.');
   if (req.body.name !== undefined) d.name = text(req.body.name, 80) || d.name;
+  if (req.body.staffId !== undefined) d.staffId = text(req.body.staffId, 30) || d.staffId;
   if (req.body.phone !== undefined) d.phone = text(req.body.phone, 30);
+  if (req.body.email !== undefined) d.email = text(req.body.email, 100);
+  if (req.body.address !== undefined) d.address = text(req.body.address, 200);
+  if (req.body.emergencyContact !== undefined) d.emergencyContact = text(req.body.emergencyContact, 120);
+  if (req.body.notes !== undefined) d.notes = text(req.body.notes, 300);
   if (req.body.employment !== undefined) d.employment = text(req.body.employment, 20) as DriverRecord['employment'];
   if (req.body.licenceNumber !== undefined) d.licenceNumber = text(req.body.licenceNumber, 40);
   if (req.body.licenceCategory !== undefined) d.licenceCategory = text(req.body.licenceCategory, 5) as DriverRecord['licenceCategory'];
@@ -1559,7 +2076,7 @@ enterprise.put('/drivers/:id', wrap((req, res) => {
   if (req.body.accidentCount !== undefined) d.accidentCount = Math.max(0, Number(req.body.accidentCount));
   if (req.body.violationCount !== undefined) d.violationCount = Math.max(0, Number(req.body.violationCount));
   if (req.body.assignedVehicleId !== undefined) d.assignedVehicleId = req.body.assignedVehicleId ? Number(req.body.assignedVehicleId) : null;
-  logAudit('Administrator', 'admin', 'Drivers', 'UPDATE', `Updated driver ${d.name} (${d.availability}, licence ${d.licenceExpiry}).`);
+  logAudit(actorName(req), 'admin', 'Drivers', 'UPDATE', `Updated driver ${d.name} (${d.availability}, licence ${d.licenceExpiry}).`);
   save();
   res.json({ ok: true });
 }));
@@ -1568,7 +2085,7 @@ enterprise.delete('/drivers/:id', wrap((req, res) => {
   const idx = state.drivers.findIndex((x) => x.id === Number(req.params.id));
   if (idx === -1) throw fail(404, 'Driver not found.');
   const [removed] = state.drivers.splice(idx, 1);
-  logAudit('Administrator', 'admin', 'Drivers', 'DELETE', `Removed driver ${removed.name}.`);
+  logAudit(actorName(req), 'admin', 'Drivers', 'DELETE', `Removed driver ${removed.name}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1595,7 +2112,7 @@ enterprise.post('/routes', wrap((req, res) => {
     notes: text(req.body.notes, 300),
   };
   state.routes.push(r);
-  logAudit('Administrator', 'admin', 'Routes', 'CREATE', `Added approved route: ${r.name}.`);
+  logAudit(actorName(req), 'admin', 'Routes', 'CREATE', `Added approved route: ${r.name}.`);
   save();
   res.json({ ok: true, id: r.id });
 }));
@@ -1615,7 +2132,7 @@ enterprise.put('/routes/:id', wrap((req, res) => {
   if (req.body.checkInRequired !== undefined) r.checkInRequired = Boolean(req.body.checkInRequired);
   if (Array.isArray(req.body.permittedFunctions)) r.permittedFunctions = req.body.permittedFunctions;
   if (req.body.notes !== undefined) r.notes = text(req.body.notes, 300);
-  logAudit('Administrator', 'admin', 'Routes', 'UPDATE', `Updated approved route ${r.name}.`);
+  logAudit(actorName(req), 'admin', 'Routes', 'UPDATE', `Updated approved route ${r.name}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1624,7 +2141,7 @@ enterprise.delete('/routes/:id', wrap((req, res) => {
   const idx = state.routes.findIndex((x) => x.id === Number(req.params.id));
   if (idx === -1) throw fail(404, 'Route not found.');
   const [removed] = state.routes.splice(idx, 1);
-  logAudit('Administrator', 'admin', 'Routes', 'DELETE', `Removed route: ${removed.name}.`);
+  logAudit(actorName(req), 'admin', 'Routes', 'DELETE', `Removed route: ${removed.name}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1657,7 +2174,7 @@ enterprise.post('/documents', wrap((req, res) => {
   };
   if (!doc.expiryDate) throw fail(400, 'Enter an expiry date.');
   state.documents.push(doc);
-  logAudit('Administrator', 'admin', 'Compliance', 'CREATE', `Added ${doc.docType} (${doc.docNumber}) for ${v.plate}, expires ${doc.expiryDate}.`);
+  logAudit(actorName(req), 'admin', 'Compliance', 'CREATE', `Added ${doc.docType} (${doc.docNumber}) for ${v.plate}, expires ${doc.expiryDate}.`);
   save();
   res.json({ ok: true, id: doc.id });
 }));
@@ -1670,7 +2187,7 @@ enterprise.put('/documents/:id', wrap((req, res) => {
   if (req.body.issuer !== undefined) doc.issuer = text(req.body.issuer, 80);
   if (req.body.mandatory !== undefined) doc.mandatory = Boolean(req.body.mandatory);
   if (req.body.notes !== undefined) doc.notes = text(req.body.notes, 250);
-  logAudit('Administrator', 'admin', 'Compliance', 'UPDATE', `Updated ${doc.docType} (${doc.docNumber}), expiry ${doc.expiryDate}.`);
+  logAudit(actorName(req), 'admin', 'Compliance', 'UPDATE', `Updated ${doc.docType} (${doc.docNumber}), expiry ${doc.expiryDate}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1679,7 +2196,7 @@ enterprise.delete('/documents/:id', wrap((req, res) => {
   const idx = state.documents.findIndex((x) => x.id === Number(req.params.id));
   if (idx === -1) throw fail(404, 'Document not found.');
   state.documents.splice(idx, 1);
-  logAudit('Administrator', 'admin', 'Compliance', 'DELETE', `Removed compliance document #${req.params.id}.`);
+  logAudit(actorName(req), 'admin', 'Compliance', 'DELETE', `Removed compliance document #${req.params.id}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1696,7 +2213,7 @@ enterprise.put('/approval-rules', wrap((req, res) => {
     levels: Array.isArray(r.levels) ? r.levels.map((l: unknown) => text(l, 50)).filter(Boolean) : ['Department Head'],
     slaHours: Math.max(1, Number(r.slaHours) || 4),
   }));
-  logAudit('Administrator', 'admin', 'Approvals', 'CONFIG', 'Updated Delegation of Authority (DoA) approval matrix.');
+  logAudit(actorName(req), 'admin', 'Approvals', 'CONFIG', 'Updated Delegation of Authority (DoA) approval matrix.');
   save();
   res.json({ ok: true });
 }));
@@ -1774,7 +2291,7 @@ enterprise.post('/fuel', wrap((req, res) => {
   };
   if (f.odometer > (v.currentOdometer || 0)) v.currentOdometer = f.odometer;
   state.fuelLogs.push(f);
-  logAudit('Administrator', 'admin', 'Fuel', 'CREATE', `Logged ${f.litres} L (₦${f.totalAmount.toLocaleString()}) for ${v.plate} at ${f.station}.`);
+  logAudit(actorName(req), 'admin', 'Fuel', 'CREATE', `Logged ${f.litres} L (₦${f.totalAmount.toLocaleString()}) for ${v.plate} at ${f.station}.`);
   save();
   res.json({ ok: true, id: f.id });
 }));
@@ -1783,7 +2300,7 @@ enterprise.delete('/fuel/:id', wrap((req, res) => {
   const idx = state.fuelLogs.findIndex((x) => x.id === Number(req.params.id));
   if (idx === -1) throw fail(404, 'Fuel record not found.');
   state.fuelLogs.splice(idx, 1);
-  logAudit('Administrator', 'admin', 'Fuel', 'DELETE', `Deleted fuel log #${req.params.id}.`);
+  logAudit(actorName(req), 'admin', 'Fuel', 'DELETE', `Deleted fuel log #${req.params.id}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1833,7 +2350,7 @@ enterprise.post('/maintenance', wrap((req, res) => {
     v.availability = 'Under Maintenance';
   }
   state.maintenance.push(m);
-  logAudit('Administrator', 'admin', 'Maintenance', 'CREATE', `${m.serviceType} logged for ${v.plate} (₦${m.cost.toLocaleString()}${criticalDefect ? ', HOLD ACTIVE' : ''}).`);
+  logAudit(actorName(req), 'admin', 'Maintenance', 'CREATE', `${m.serviceType} logged for ${v.plate} (₦${m.cost.toLocaleString()}${criticalDefect ? ', HOLD ACTIVE' : ''}).`);
   save();
   res.json({ ok: true, id: m.id, holdActive: criticalDefect });
 }));
@@ -1846,7 +2363,7 @@ enterprise.post('/maintenance/:id/clear', wrap((req, res) => {
   if (v && !state.maintenance.some((x) => x.vehicleId === v.id && x.criticalDefect && !x.cleared)) {
     if (v.availability === 'Under Maintenance') v.availability = 'Available';
   }
-  logAudit('Administrator', 'admin', 'Maintenance', 'CLEAR_HOLD', `Cleared safety/maintenance hold for ${v?.plate || `#${m.vehicleId}`}.`);
+  logAudit(actorName(req), 'admin', 'Maintenance', 'CLEAR_HOLD', `Cleared safety/maintenance hold for ${v?.plate || `#${m.vehicleId}`}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1874,7 +2391,7 @@ enterprise.put('/incidents/:id', wrap((req, res) => {
   if (!inc) throw fail(404, 'Incident not found.');
   if (req.body.status !== undefined) inc.status = text(req.body.status, 20) as IncidentRecord['status'];
   if (req.body.resolutionNotes !== undefined) inc.resolutionNotes = text(req.body.resolutionNotes, 400);
-  logAudit('Administrator', 'admin', 'Incidents', 'UPDATE', `Incident #${inc.id} marked ${inc.status}.`);
+  logAudit(actorName(req), 'admin', 'Incidents', 'UPDATE', `Incident #${inc.id} marked ${inc.status}.`);
   save();
   res.json({ ok: true });
 }));
@@ -1898,7 +2415,7 @@ enterprise.post('/vendors', wrap((req, res) => {
     notes: text(req.body.notes, 250),
   };
   state.vendors.push(vendor);
-  logAudit('Administrator', 'admin', 'Vendors', 'CREATE', `Added approved vendor ${vendor.name}.`);
+  logAudit(actorName(req), 'admin', 'Vendors', 'CREATE', `Added approved vendor ${vendor.name}.`);
   save();
   res.json({ ok: true, id: vendor.id });
 }));
@@ -1915,7 +2432,7 @@ enterprise.put('/vendors/:id', wrap((req, res) => {
   if (req.body.compliant !== undefined) vendor.compliant = Boolean(req.body.compliant);
   if (req.body.slaScore !== undefined) vendor.slaScore = Math.min(100, Math.max(0, Number(req.body.slaScore) || 0));
   if (req.body.notes !== undefined) vendor.notes = text(req.body.notes, 250);
-  logAudit('Administrator', 'admin', 'Vendors', 'UPDATE', `Updated vendor ${vendor.name} (SLA ${vendor.slaScore}%, compliant: ${vendor.compliant}).`);
+  logAudit(actorName(req), 'admin', 'Vendors', 'UPDATE', `Updated vendor ${vendor.name} (SLA ${vendor.slaScore}%, compliant: ${vendor.compliant}).`);
   save();
   res.json({ ok: true });
 }));
@@ -1962,11 +2479,11 @@ enterprise.post('/hires', wrap((req, res) => {
     invoiceRef: text(req.body.invoiceRef, 40),
     purpose: text(req.body.purpose, 200),
     status: 'requested',
-    requestedBy: 'Administrator',
+    requestedBy: actorName(req),
     createdAt: Date.now(),
   };
   state.hires.unshift(h);
-  logAudit('Administrator', 'admin', 'Vendors', 'HIRE_CREATE', `External hire request with ${vendor.name} (${h.days}d, ₦${h.totalCost.toLocaleString()}).`);
+  logAudit(actorName(req), 'admin', 'Vendors', 'HIRE_CREATE', `External hire request with ${vendor.name} (${h.days}d, ₦${h.totalCost.toLocaleString()}).`);
   save();
   res.json({ ok: true, id: h.id });
 }));
@@ -1976,7 +2493,7 @@ enterprise.put('/hires/:id', wrap((req, res) => {
   if (!h) throw fail(404, 'Hire request not found.');
   if (req.body.status !== undefined) h.status = text(req.body.status, 20) as HireRequestRecord['status'];
   if (req.body.invoiceRef !== undefined) h.invoiceRef = text(req.body.invoiceRef, 40);
-  logAudit('Administrator', 'admin', 'Vendors', 'HIRE_UPDATE', `External hire #${h.id} status: ${h.status}.`);
+  logAudit(actorName(req), 'admin', 'Vendors', 'HIRE_UPDATE', `External hire #${h.id} status: ${h.status}.`);
   save();
   res.json({ ok: true });
 }));

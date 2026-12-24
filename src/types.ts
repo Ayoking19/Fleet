@@ -177,6 +177,12 @@ export interface OfficialUser {
   staffId?: string;
   department?: string;
   region?: string;
+  phone?: string;
+  email?: string;
+  jobTitle?: string;
+  active?: boolean;
+  createdAt?: number | null;
+  lastLoginAt?: number | null;
   userCategory?:
     | 'Board & Executive'
     | 'Senior Management'
@@ -201,6 +207,68 @@ export interface OfficialUser {
   policyAcceptedAt?: number | null;
 }
 
+export interface AdminAccount {
+  id: number;
+  name: string;
+  username: string;
+  isPrimary: boolean;
+  self: boolean;
+  staffId: string;
+  department: string;
+  region: string;
+  phone: string;
+  email: string;
+  jobTitle: string;
+  active: boolean;
+  createdAt: number | null;
+  lastLoginAt: number | null;
+  policyAcceptedAt: number | null;
+  promotedFromOfficial?: boolean;
+}
+
+export interface ProfileData {
+  role: Role;
+  canEdit: boolean;
+  isPrimary?: boolean;
+  id: number;
+  name: string;
+  username?: string;
+  staffId: string;
+  department?: string;
+  region?: string;
+  phone: string;
+  email: string;
+  jobTitle?: string;
+  active?: boolean;
+  createdAt?: number | null;
+  lastLoginAt?: number | null;
+  policyAcceptedAt?: number | null;
+  // Official-specific
+  userCategory?: string;
+  enterpriseRole?: string;
+  sponsoredContractor?: boolean;
+  // Driver-specific
+  plate?: string;
+  vehicleName?: string;
+  seats?: number;
+  employment?: string;
+  licenceNumber?: string;
+  licenceCategory?: string;
+  licenceExpiry?: string;
+  yearsExperience?: number;
+  certified?: boolean;
+  defensiveTrainingDate?: string;
+  availability?: string;
+  punctualityScore?: number;
+  fuelEfficiencyScore?: number;
+  conductScore?: number;
+  accidentCount?: number;
+  violationCount?: number;
+  address?: string;
+  emergencyContact?: string;
+  notes?: string;
+}
+
 export interface FleetData {
   role: 'admin' | 'user';
   name: string;
@@ -208,6 +276,7 @@ export interface FleetData {
   vehicles: Vehicle[];
   trips: Trip[];
   users: OfficialUser[];
+  admins?: AdminAccount[];
 }
 
 export interface DriverData {
@@ -376,6 +445,7 @@ export type DashboardTab =
   | 'reports'
   | 'policy'
   | 'audit'
+  | 'profile'
   | 'manage'
   | 'add';
 
@@ -383,6 +453,8 @@ export interface SessionInfo {
   role: Role;
   name: string;
   username?: string;
+  staffId?: string;
+  isPrimary?: boolean;
   plate?: string;
   userId?: number | null;
   vehicleId?: number;
@@ -448,6 +520,11 @@ export interface DriverRecord {
   fuelEfficiencyScore: number;
   conductScore: number;
   assignedVehicleId: number | null;
+  email?: string;
+  address?: string;
+  emergencyContact?: string;
+  notes?: string;
+  lastLoginAt?: number | null;
 }
 
 export interface ApprovedRouteRecord {

@@ -12,12 +12,14 @@ import {
   Radio,
   Square,
   Truck,
+  UserCircle2,
 } from 'lucide-react';
-import { api, formatDateTime } from '../lib/api.ts';
+import { api, formatDateTime, isNetworkError } from '../lib/api.ts';
 import { readSharingPref, writeSharingPref } from '../lib/draft.ts';
 import type { DriverData, IncidentRecord, Trip } from '../types.ts';
 import { ReturnTripModal } from './enterprise/DispatchReturnModals.tsx';
 import { PolicyPanel } from './enterprise/PolicyAndAudit.tsx';
+import { ProfilePanel } from './ProfilePanel.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { ReportsPanel } from './ReportsPanel.tsx';
 import { StopList } from './StopList.tsx';
@@ -40,7 +42,7 @@ interface Props {
 
 export const DriverView: React.FC<Props> = ({ company, onLogout, onToast }) => {
   const [data, setData] = useState<DriverData | null>(null);
-  const [activeTab, setActiveTab] = useState<'trips' | 'fuel' | 'history' | 'incident' | 'policy' | 'report'>('trips');
+  const [activeTab, setActiveTab] = useState<'trips' | 'fuel' | 'history' | 'incident' | 'policy' | 'report' | 'profile'>('trips');
   const [returnTrip, setReturnTrip] = useState<Trip | null>(null);
   const [fuelLitres, setFuelLitres] = useState('');
   const [fuelPrice, setFuelPrice] = useState('950');
@@ -62,23 +64,61 @@ export const DriverView: React.FC<Props> = ({ company, onLogout, onToast }) => {
   const latestRef = useRef<{ lat: number; lng: number; speed: number | null } | null>(null);
   const sendTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const wakeLockRef = useRef<any>(null);
+  const pollInFlightRef = useRef(false);
+  const pollFailCountRef = useRef(0);
 
-  const loadMe = async () => {
+  const loadMe = async (isBackground = false) => {
+    if (isBackground && (document.hidden || pollInFlightRef.current)) return;
+    pollInFlightRef.current = true;
     try {
       const me = await api<DriverData>('/api/driver/me');
+      pollFailCountRef.current = 0;
       setData(me);
     } catch (err: any) {
-      if (err.status === 401) onLogout();
-      else onToast(err.message || 'Could not refresh trips.', 'error');
+      if (err.status === 401) {
+        onLogout();
+        return;
+      }
+      if (isBackground) {
+        if (document.hidden) return;
+        pollFailCountRef.current += 1;
+        if (pollFailCountRef.current === 3) {
+          onToast(
+            isNetworkError(err)
+              ? 'Unable to refresh trips. Please check your network connection.'
+              : err.message || 'Could not refresh trips.',
+            'error',
+          );
+        }
+      } else {
+        onToast(
+          isNetworkError(err)
+            ? 'Please check your network connection and try again.'
+            : err.message || 'Could not refresh trips.',
+          'error',
+        );
+      }
+    } finally {
+      pollInFlightRef.current = false;
     }
   };
 
   useEffect(() => {
-    loadMe();
-    const poll = setInterval(loadMe, 5000);
+    loadMe(false);
+    const poll = setInterval(() => {
+      if (!document.hidden) loadMe(true);
+    }, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        pollFailCountRef.current = 0;
+        loadMe(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     if (readSharingPref()) startSharing();
     return () => {
       clearInterval(poll);
+      document.removeEventListener('visibilitychange', onVisibility);
       stopSharing(false);
     };
   }, []);
@@ -89,7 +129,11 @@ export const DriverView: React.FC<Props> = ({ company, onLogout, onToast }) => {
       await api('/api/driver/location', { method: 'POST', body: latestRef.current });
       setGpsStatus(`Location sent at ${new Date().toLocaleTimeString()}`);
     } catch (err: any) {
-      setGpsStatus(`Could not send location: ${err.message}`);
+      setGpsStatus(
+        isNetworkError(err)
+          ? 'Waiting for network connection…'
+          : `Could not send location: ${err.message}`,
+      );
     }
   };
 
@@ -318,6 +362,18 @@ export const DriverView: React.FC<Props> = ({ company, onLogout, onToast }) => {
         </div>
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <PWAInstallButton variant="header" />
+          <button
+            type="button"
+            onClick={() => setActiveTab('profile')}
+            title="My Profile"
+            aria-label="My Profile"
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] sm:text-xs font-semibold text-white transition min-h-[34px] whitespace-nowrap cursor-pointer ${
+              activeTab === 'profile' ? 'bg-[#f57c1f]' : 'bg-white/10 hover:bg-white/20'
+            }`}
+          >
+            <UserCircle2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Profile</span>
+          </button>
           <button
             type="button"
             onClick={handleLogout}
@@ -598,6 +654,12 @@ export const DriverView: React.FC<Props> = ({ company, onLogout, onToast }) => {
             defaultTitle="My Driver Trip Report"
             onToast={onToast}
           />
+        )}
+
+        {activeTab === 'profile' && (
+          <section className="no-print">
+            <ProfilePanel onToast={onToast} />
+          </section>
         )}
       </main>
 

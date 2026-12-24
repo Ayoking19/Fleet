@@ -19,6 +19,7 @@ export const state: AppState = {
   vehicles: [],
   trips: [],
   users: [],
+  admins: [],
   drivers: [],
   routes: [],
   documents: [],
@@ -50,6 +51,7 @@ function ensureEnterpriseDefaults() {
   state.vehicles = Array.isArray(state.vehicles) ? state.vehicles : [];
   state.trips = Array.isArray(state.trips) ? state.trips : [];
   state.users = Array.isArray(state.users) ? state.users : [];
+  state.admins = Array.isArray(state.admins) ? state.admins : [];
   state.drivers = Array.isArray(state.drivers) ? state.drivers : [];
   state.routes = Array.isArray(state.routes) ? state.routes : [];
   state.documents = Array.isArray(state.documents) ? state.documents : [];
@@ -97,13 +99,91 @@ function ensureEnterpriseDefaults() {
     if (typeof v.tankLitres !== 'number') v.tankLitres = v.category === 'Truck' ? 120 : v.category === 'Bus' ? 75 : 55;
   }
 
-  // Enrich official accounts with eligibility metadata if missing
+  // Migrate any legacy admin accounts stored in state.users into state.admins
+  const legacyAdmins = state.users.filter((u) => u.type === 'admin');
+  if (legacyAdmins.length > 0) {
+    for (const la of legacyAdmins) {
+      if (!state.admins.some((a) => a.username === la.username)) {
+        state.admins.push({
+          id: la.id,
+          name: la.name,
+          username: la.username,
+          salt: la.salt,
+          hash: la.hash,
+          isPrimary: false,
+          staffId: la.staffId || `ADM-${String(la.id).padStart(3, '0')}`,
+          department: la.department || 'Transport Administration',
+          region: la.region || 'Lagos Region',
+          phone: la.phone || '',
+          email: la.email || '',
+          jobTitle: la.jobTitle || 'Administrator',
+          active: la.active !== false,
+          createdAt: la.createdAt || Date.now(),
+          lastLoginAt: la.lastLoginAt,
+          policyAcceptedAt: la.policyAcceptedAt,
+        });
+      }
+    }
+    state.users = state.users.filter((u) => u.type !== 'admin');
+  }
+
+  // Ensure built-in primary admin profile exists (password stays controlled by ADMIN_PASSWORD)
+  const existingPrimary = state.admins.find((a) => a.isPrimary || a.username === 'admin');
+  if (!existingPrimary) {
+    state.admins.unshift({
+      id: 0,
+      name: 'Administrator',
+      username: 'admin',
+      salt: '',
+      hash: '',
+      isPrimary: true,
+      staffId: 'ADM-0001',
+      department: 'Fleet Administration',
+      region: 'Lagos Region',
+      phone: '',
+      email: '',
+      jobTitle: 'System Administrator',
+      active: true,
+      createdAt: Date.now(),
+      policyAcceptedAt: state.adminPolicyAcceptedAt,
+    });
+  } else {
+    existingPrimary.isPrimary = true;
+    existingPrimary.id = 0;
+    existingPrimary.username = 'admin';
+    existingPrimary.active = true;
+    if (!existingPrimary.staffId) existingPrimary.staffId = 'ADM-0001';
+    if (!existingPrimary.department) existingPrimary.department = 'Fleet Administration';
+    if (!existingPrimary.region) existingPrimary.region = 'Lagos Region';
+    if (!existingPrimary.jobTitle) existingPrimary.jobTitle = 'System Administrator';
+    if (existingPrimary.policyAcceptedAt && !state.adminPolicyAcceptedAt) {
+      state.adminPolicyAcceptedAt = existingPrimary.policyAcceptedAt;
+    } else if (state.adminPolicyAcceptedAt && !existingPrimary.policyAcceptedAt) {
+      existingPrimary.policyAcceptedAt = state.adminPolicyAcceptedAt;
+    }
+  }
+
+  // Enrich official accounts with eligibility & profile metadata if missing
   for (const u of state.users) {
+    u.type = 'user';
     if (!u.staffId) u.staffId = `STF-${String(u.id).padStart(4, '0')}`;
     if (!u.department) u.department = 'Operations';
     if (!u.region) u.region = 'Lagos Region';
     if (!u.userCategory) u.userCategory = 'Departmental Head';
     if (!u.enterpriseRole) u.enterpriseRole = 'Employee / Requester';
+    if (typeof u.active !== 'boolean') u.active = true;
+  }
+
+  // Ensure all non-primary admins have defaults
+  for (const a of state.admins) {
+    if (!a.staffId) a.staffId = `ADM-${String(a.id).padStart(4, '0')}`;
+    if (!a.department) a.department = 'Fleet Administration';
+    if (!a.region) a.region = 'Lagos Region';
+    if (!a.jobTitle) a.jobTitle = 'Administrator';
+    if (typeof a.active !== 'boolean') a.active = true;
+    if (!a.createdAt) a.createdAt = Date.now();
+    a.phone = a.phone || '';
+    a.email = a.email || '';
   }
 
   // Seed starter drivers matching pre-loaded vehicles
@@ -386,6 +466,7 @@ export function flush(): Promise<void> {
     vehicles: state.vehicles,
     trips: state.trips.map(({ cache: _c, ...rest }) => rest),
     users: state.users,
+    admins: state.admins,
     drivers: state.drivers,
     routes: state.routes,
     documents: state.documents,
