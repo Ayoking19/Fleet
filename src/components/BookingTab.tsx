@@ -73,6 +73,7 @@ export const BookingTab: React.FC<Props> = ({
   onBooked,
 }) => {
   const [resultsMap, setResultsMap] = useState<Record<string, GeoPoint[]>>({});
+  const [noResultsMap, setNoResultsMap] = useState<Record<string, boolean>>({});
   const [searchingMap, setSearchingMap] = useState<Record<string, boolean>>({});
   const [whenOpen, setWhenOpen] = useState(false);
   const [whenDate, setWhenDate] = useState('');
@@ -86,6 +87,7 @@ export const BookingTab: React.FC<Props> = ({
   } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const timersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const reqSeqRef = useRef<Record<string, number>>({});
 
   const passengerList = useMemo(
     () => draft.passengersText.split('\n').map((s) => s.trim()).filter(Boolean),
@@ -144,45 +146,56 @@ export const BookingTab: React.FC<Props> = ({
   const handleQueryChange = (id: string, query: string) => {
     updateStop(id, { query, place: null });
     setResultsMap((prev) => ({ ...prev, [id]: [] }));
+    setNoResultsMap((prev) => ({ ...prev, [id]: false }));
     clearTimeout(timersRef.current[id]);
+    const seq = (reqSeqRef.current[id] || 0) + 1;
+    reqSeqRef.current[id] = seq;
     const clean = query.trim();
     if (clean.length < 3) return;
     timersRef.current[id] = setTimeout(async () => {
       try {
         const res = await api<GeoPoint[]>(`/api/admin/suggest-places?q=${encodeURIComponent(clean)}`);
-        if (res.length) {
-          setResultsMap((prev) => ({ ...prev, [id]: res }));
-        }
+        if (reqSeqRef.current[id] !== seq) return;
+        setResultsMap((prev) => ({ ...prev, [id]: res }));
       } catch {
         // silent autocomplete fallback
       }
-    }, 450);
+    }, 320);
   };
 
   const handleFind = async (id: string, query: string) => {
     clearTimeout(timersRef.current[id]);
+    const seq = (reqSeqRef.current[id] || 0) + 1;
+    reqSeqRef.current[id] = seq;
     const clean = query.trim();
     if (clean.length < 3) {
       onToast('Type at least 3 letters to search.', 'error');
       return;
     }
     setSearchingMap((prev) => ({ ...prev, [id]: true }));
+    setNoResultsMap((prev) => ({ ...prev, [id]: false }));
     try {
       const res = await api<GeoPoint[]>(`/api/admin/search?q=${encodeURIComponent(clean)}`);
+      if (reqSeqRef.current[id] !== seq) return;
       setResultsMap((prev) => ({ ...prev, [id]: res }));
+      setNoResultsMap((prev) => ({ ...prev, [id]: res.length === 0 }));
       if (!res.length) {
         onToast('Nothing found. Try a nearby landmark or drop a pin on the map.', 'info');
       }
     } catch (err: any) {
+      if (reqSeqRef.current[id] !== seq) return;
       onToast(err.message || 'Search failed.', 'error');
     } finally {
-      setSearchingMap((prev) => ({ ...prev, [id]: false }));
+      if (reqSeqRef.current[id] === seq) {
+        setSearchingMap((prev) => ({ ...prev, [id]: false }));
+      }
     }
   };
 
   const handleChoosePlace = (id: string, place: GeoPoint) => {
     updateStop(id, { place, query: place.name });
     setResultsMap((prev) => ({ ...prev, [id]: [] }));
+    setNoResultsMap((prev) => ({ ...prev, [id]: false }));
   };
 
   const handleAddStop = () => {
@@ -382,6 +395,12 @@ export const BookingTab: React.FC<Props> = ({
           <input
             value={stop.query}
             onChange={(e) => handleQueryChange(stop.id, e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleFind(stop.id, stop.query);
+              }
+            }}
             placeholder={placeholder}
             className="flex-1 min-w-0 rounded-lg border border-[#cbd5e1] bg-white px-3 py-2 text-xs text-[#0f2238] outline-none focus:border-[#0f2238] focus:ring-2 focus:ring-[#0f2238]/10 min-h-[40px]"
           />
@@ -416,6 +435,12 @@ export const BookingTab: React.FC<Props> = ({
               </button>
             ))}
           </div>
+        )}
+
+        {!stop.place && !searching && results.length === 0 && noResultsMap[stop.id] && (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-[#92400e]">
+            No matching places found. Try a nearby landmark or click <strong>Drop pin on map</strong> below.
+          </p>
         )}
 
         <div className="flex flex-wrap items-center gap-2">

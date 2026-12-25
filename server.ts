@@ -550,12 +550,15 @@ app.post('/api/logout', (req, res) => {
 });
 
 // ---------- role-aware profile endpoints ----------
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 app.get('/api/profile', auth('admin', 'user', 'driver'), wrap((req, res) => {
   if (req.role === 'admin' && req.admin) {
     const a = req.admin;
     return res.json({
       role: 'admin',
       canEdit: true,
+      canEditFull: true,
       isPrimary: isPrimaryAdminRecord(a),
       id: a.id,
       name: a.name,
@@ -576,7 +579,8 @@ app.get('/api/profile', auth('admin', 'user', 'driver'), wrap((req, res) => {
     const u = req.user;
     return res.json({
       role: 'user',
-      canEdit: false,
+      canEdit: true,
+      canEditFull: false,
       isPrimary: false,
       id: u.id,
       name: u.name,
@@ -600,7 +604,8 @@ app.get('/api/profile', auth('admin', 'user', 'driver'), wrap((req, res) => {
   const d = findDriverForVehicle(v);
   return res.json({
     role: 'driver',
-    canEdit: false,
+    canEdit: true,
+    canEditFull: false,
     id: d?.id ?? v.id,
     name: d?.name || v.driverName || v.plate,
     staffId: d?.staffId || '',
@@ -633,41 +638,171 @@ app.get('/api/profile', auth('admin', 'user', 'driver'), wrap((req, res) => {
 }));
 
 app.put('/api/profile', auth('admin', 'user', 'driver'), wrap((req, res) => {
-  if (req.role !== 'admin' || !req.admin) {
-    throw fail(403, 'Only administrators can edit profiles.');
-  }
-  const a = req.admin;
-  if (req.body.name !== undefined) {
-    const nextName = text(req.body.name, 60);
-    if (!nextName) throw fail(400, 'Enter a valid full name.');
-    a.name = nextName;
-  }
-  if (req.body.staffId !== undefined) {
-    const nextStaffId = text(req.body.staffId, 30);
-    if (nextStaffId && isStaffIdTaken(nextStaffId, { role: 'admin', id: a.id })) {
-      throw fail(409, 'That Staff ID is already assigned to another account.');
+  const validateEmail = (raw: unknown): string => {
+    const clean = text(raw, 100);
+    if (clean && !EMAIL_RE.test(clean)) throw fail(400, 'Enter a valid email address.');
+    return clean;
+  };
+
+  if (req.role === 'admin' && req.admin) {
+    const a = req.admin;
+    if (req.body.name !== undefined) {
+      const nextName = text(req.body.name, 60);
+      if (!nextName) throw fail(400, 'Enter a valid full name.');
+      a.name = nextName;
     }
-    a.staffId = nextStaffId;
-  }
-  if (req.body.department !== undefined) a.department = text(req.body.department, 60);
-  if (req.body.region !== undefined) a.region = text(req.body.region, 60);
-  if (req.body.phone !== undefined) a.phone = text(req.body.phone, 30);
-  if (req.body.email !== undefined) a.email = text(req.body.email, 100);
-  if (req.body.jobTitle !== undefined) a.jobTitle = text(req.body.jobTitle, 60);
-  if (req.body.newPassword !== undefined && String(req.body.newPassword) !== '') {
-    if (isPrimaryAdminRecord(a)) {
-      throw fail(400, 'The primary admin password is controlled by ADMIN_PASSWORD on the server.');
+    if (req.body.staffId !== undefined) {
+      const nextStaffId = text(req.body.staffId, 30);
+      if (nextStaffId && isStaffIdTaken(nextStaffId, { role: 'admin', id: a.id })) {
+        throw fail(409, 'That Staff ID is already assigned to another account.');
+      }
+      a.staffId = nextStaffId;
     }
-    const pw = String(req.body.newPassword);
-    if (pw.length < 8 || pw.length > 100) {
-      throw fail(400, 'New password must be 8 to 100 characters.');
+    if (req.body.department !== undefined) a.department = text(req.body.department, 60);
+    if (req.body.region !== undefined) a.region = text(req.body.region, 60);
+    if (req.body.phone !== undefined) a.phone = text(req.body.phone, 30);
+    if (req.body.email !== undefined) a.email = validateEmail(req.body.email);
+    if (req.body.jobTitle !== undefined) a.jobTitle = text(req.body.jobTitle, 60);
+    let changedPassword = false;
+    if (req.body.newPassword !== undefined && String(req.body.newPassword) !== '') {
+      if (isPrimaryAdminRecord(a)) {
+        throw fail(400, 'The primary admin password is controlled by ADMIN_PASSWORD on the server.');
+      }
+      const currentPw = String(req.body.currentPassword || '');
+      if (!currentPw || !a.hash || !same(hashPassword(currentPw, a.salt), a.hash)) {
+        throw fail(403, 'Enter your current password correctly to set a new one.');
+      }
+      const pw = String(req.body.newPassword);
+      if (pw.length < 8 || pw.length > 100) {
+        throw fail(400, 'New password must be 8 to 100 characters.');
+      }
+      a.salt = crypto.randomBytes(16).toString('hex');
+      a.hash = hashPassword(pw, a.salt);
+      changedPassword = true;
     }
-    a.salt = crypto.randomBytes(16).toString('hex');
-    a.hash = hashPassword(pw, a.salt);
+    logAudit(
+      a.name,
+      'admin',
+      'Profile',
+      'UPDATE',
+      `${a.name} (${a.username}) updated their administrator profile${changedPassword ? ' and password' : ''}.`,
+    );
+    save();
+    return res.json({ ok: true, name: a.name, staffId: a.staffId, changedPassword });
   }
-  logAudit(a.name, 'admin', 'Profile', 'UPDATE', `${a.name} (${a.username}) updated their administrator profile.`);
-  save();
-  res.json({ ok: true, name: a.name, staffId: a.staffId });
+
+  if (req.role === 'user' && req.user) {
+    const u = req.user;
+    const changed: string[] = [];
+    if (req.body.phone !== undefined) {
+      u.phone = text(req.body.phone, 30);
+      changed.push('phone');
+    }
+    if (req.body.email !== undefined) {
+      u.email = validateEmail(req.body.email);
+      changed.push('email');
+    }
+    let changedPassword = false;
+    if (req.body.newPassword !== undefined && String(req.body.newPassword) !== '') {
+      const currentPw = String(req.body.currentPassword || '');
+      if (!currentPw || !u.hash || !same(hashPassword(currentPw, u.salt), u.hash)) {
+        throw fail(403, 'Enter your current password correctly to set a new one.');
+      }
+      const pw = String(req.body.newPassword);
+      if (pw.length < 8 || pw.length > 100) {
+        throw fail(400, 'New password must be 8 to 100 characters.');
+      }
+      u.salt = crypto.randomBytes(16).toString('hex');
+      u.hash = hashPassword(pw, u.salt);
+      changedPassword = true;
+      changed.push('password');
+    }
+    logAudit(
+      u.name,
+      'user',
+      'Profile',
+      'SELF_UPDATE',
+      `${u.name} (${u.username}) updated their ${changed.join(', ') || 'contact details'}.`,
+    );
+    save();
+    return res.json({ ok: true, name: u.name, staffId: u.staffId || '', changedPassword });
+  }
+
+  if (req.role === 'driver' && req.vehicle) {
+    const v = req.vehicle;
+    let d = findDriverForVehicle(v);
+    const changed: string[] = [];
+
+    const wantsContactRecord = req.body.email !== undefined || req.body.emergencyContact !== undefined;
+    if (!d && wantsContactRecord) {
+      d = {
+        id: state.nextId++,
+        name: v.driverName || v.plate,
+        staffId: `DRV-${String(v.id).padStart(3, '0')}`,
+        phone: v.driverPhone || '',
+        email: '',
+        emergencyContact: '',
+        employment: v.demo ? 'contract' : 'permanent',
+        licenceNumber: '',
+        licenceCategory: v.category === 'Truck' ? 'E' : v.category === 'Bus' ? 'D' : 'B',
+        licenceExpiry: '',
+        yearsExperience: 0,
+        permittedCategories: [v.category || 'Sedan'],
+        certified: false,
+        defensiveTrainingDate: '',
+        accidentCount: 0,
+        violationCount: 0,
+        availability: 'Available',
+        punctualityScore: 90,
+        fuelEfficiencyScore: 90,
+        conductScore: 90,
+        assignedVehicleId: v.id,
+      };
+      state.drivers.push(d);
+    }
+
+    if (req.body.phone !== undefined) {
+      const nextPhone = text(req.body.phone, 30);
+      v.driverPhone = nextPhone;
+      if (d) d.phone = nextPhone;
+      changed.push('phone');
+    }
+    if (req.body.email !== undefined && d) {
+      d.email = validateEmail(req.body.email);
+      changed.push('email');
+    }
+    if (req.body.emergencyContact !== undefined && d) {
+      d.emergencyContact = text(req.body.emergencyContact, 100);
+      changed.push('emergency contact');
+    }
+    let changedPin = false;
+    if (req.body.newPin !== undefined && String(req.body.newPin).trim() !== '') {
+      const currentPin = text(req.body.currentPin, 12);
+      if (!currentPin || !same(currentPin, v.pin)) {
+        throw fail(403, 'Enter your current PIN correctly to set a new one.');
+      }
+      const nextPin = text(req.body.newPin, 12);
+      if (!/^\d{4,12}$/.test(nextPin)) {
+        throw fail(400, 'New Driver PIN must be 4 to 12 digits.');
+      }
+      v.pin = nextPin;
+      changedPin = true;
+      changed.push('PIN');
+    }
+
+    const label = d?.name || v.driverName || v.plate;
+    logAudit(
+      label,
+      'driver',
+      'Profile',
+      'SELF_UPDATE',
+      `${label} (${v.plate}) updated their ${changed.join(', ') || 'contact details'}.`,
+    );
+    save();
+    return res.json({ ok: true, name: label, staffId: d?.staffId || '', changedPin });
+  }
+
+  throw fail(403, 'Unable to update this profile.');
 }));
 
 // ---------- trip progress & vehicle presentation ----------

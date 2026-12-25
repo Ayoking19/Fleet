@@ -56,6 +56,9 @@ export async function route(...points: { lat: number; lng: number }[]): Promise<
 }
 
 const cache = new Map<string, GeoPoint[]>();
+const suggestCache = new Map<string, GeoPoint[]>();
+const NIGERIA_BBOX = '2.668,4.273,14.678,13.892';
+
 interface QueueJob {
   url: string;
   resolve: (value: any) => void;
@@ -64,6 +67,7 @@ interface QueueJob {
 const urgent: QueueJob[] = [];
 const background: QueueJob[] = [];
 let busy = false;
+let lastNominatimAt = 0;
 
 async function pump() {
   if (busy) return;
@@ -71,12 +75,17 @@ async function pump() {
   while (urgent.length || background.length) {
     const job = urgent.shift() || background.shift();
     if (!job) break;
+    const elapsed = Date.now() - lastNominatimAt;
+    if (elapsed < 1100) {
+      await new Promise((r) => setTimeout(r, 1100 - elapsed));
+    }
     try {
+      lastNominatimAt = Date.now();
       job.resolve(await getJson(job.url));
     } catch (e) {
+      lastNominatimAt = Date.now();
       job.reject(e);
     }
-    await new Promise((r) => setTimeout(r, 1100));
   }
   busy = false;
 }
@@ -89,80 +98,185 @@ function queued(url: string, list: QueueJob[] = urgent): Promise<any> {
 }
 
 async function nominatim(q: string): Promise<GeoPoint[]> {
-  const cc = process.env.COUNTRY_CODE || 'ng';
+  const cc = (process.env.COUNTRY_CODE || 'ng').toLowerCase();
   const data = await queued(
-    `https://nominatim.openstreetmap.org/search?format=json&limit=8&countrycodes=${cc}&q=${encodeURIComponent(q)}`,
+    `https://nominatim.openstreetmap.org/search?format=json&limit=8&countrycodes=${encodeURIComponent(cc)}&q=${encodeURIComponent(q)}`,
   );
-  return data.map((p: any) => ({ name: p.display_name, lat: Number(p.lat), lng: Number(p.lon) }));
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((p: any) => ({ name: String(p.display_name || '').trim(), lat: Number(p.lat), lng: Number(p.lon) }))
+    .filter((p) => p.name && Number.isFinite(p.lat) && Number.isFinite(p.lng));
 }
 
 async function photon(q: string): Promise<GeoPoint[]> {
   const cc = (process.env.COUNTRY_CODE || 'ng').toUpperCase();
+  const bboxParam = cc === 'NG' ? `&bbox=${NIGERIA_BBOX}` : '';
   const data = await getJson(
-    `https://photon.komoot.io/api/?limit=20&lat=6.52&lon=3.38&q=${encodeURIComponent(q)}`,
+    `https://photon.komoot.io/api/?limit=20&lat=6.52&lon=3.38${bboxParam}&q=${encodeURIComponent(q)}`,
   );
   return (data.features || [])
-    .filter((f: any) => !cc || f.properties?.countrycode === cc)
+    .filter((f: any) => {
+      if (!cc) return true;
+      const fcc = String(f.properties?.countrycode || '').toUpperCase();
+      if (fcc) return fcc === cc;
+      return cc === 'NG' && String(f.properties?.country || '').toLowerCase() === 'nigeria';
+    })
     .map((f: any) => {
       const p = f.properties || {};
       const name = [...new Set([p.name, p.street, p.district, p.city, p.county, p.state].filter(Boolean))].join(', ');
-      return { name, lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] };
-    });
+      return { name, lat: Number(f.geometry?.coordinates?.[1]), lng: Number(f.geometry?.coordinates?.[0]) };
+    })
+    .filter((p: GeoPoint) => p.name && Number.isFinite(p.lat) && Number.isFinite(p.lng));
 }
 
+const STOP_WORDS = new Set([
+  'the',
+  'and',
+  'near',
+  'opposite',
+  'beside',
+  'behind',
+  'off',
+  'after',
+  'before',
+  'around',
+  'street',
+  'road',
+  'avenue',
+  'close',
+  'lane',
+  'drive',
+  'estate',
+  'area',
+  'nigeria',
+]);
+
 const wordsOf = (q: string) =>
-  q
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length > 2 && !['the', 'and', 'near', 'opposite', 'beside', 'behind'].includes(w));
+  [...new Set(
+    q
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 3 && !STOP_WORDS.has(w)),
+  )];
 
 function merge(into: GeoPoint[], more: GeoPoint[]) {
   for (const p of more) {
-    const first = p.name.split(',')[0].toLowerCase();
-    if (!into.some((x) => x.name.split(',')[0].toLowerCase() === first && haversineKm(x, p) < 0.05)) {
-      into.push(p);
-    }
+    const parts = p.name.toLowerCase().split(',').map((s) => s.trim());
+    const first = parts[0] || '';
+    const second = parts[1] || '';
+    const isDup = into.some((x) => {
+      const xp = x.name.toLowerCase().split(',').map((s) => s.trim());
+      const dist = haversineKm(x, p);
+      if (xp[0] === first && dist < 0.08) return true;
+      if (xp[0] === first && second && xp[1] === second && dist < 0.6) return true;
+      return false;
+    });
+    if (!isDup) into.push(p);
   }
 }
 
 function rank(list: GeoPoint[], q: string) {
+  const cleanQ = q.toLowerCase().trim();
   const words = wordsOf(q);
-  const score = (p: GeoPoint) => words.filter((w) => p.name.toLowerCase().includes(w)).length;
-  return list.sort((a, b) => score(b) - score(a));
+  const score = (p: GeoPoint) => {
+    const lower = p.name.toLowerCase();
+    let s = lower.includes(cleanQ) ? 10 : 0;
+    for (const w of words) {
+      if (lower.includes(w)) {
+        s += 3;
+      } else if (w.length >= 5 && lower.includes(w.slice(0, 5))) {
+        s += 1;
+      }
+    }
+    return s;
+  };
+  return [...list].sort((a, b) => score(b) - score(a));
 }
 
 export async function suggest(q: string): Promise<GeoPoint[]> {
-  return rank(await photon(q), q).slice(0, 6);
+  const clean = q.trim();
+  const key = clean.toLowerCase();
+  if (suggestCache.has(key)) return suggestCache.get(key)!;
+
+  const combined: GeoPoint[] = [];
+  merge(combined, await photon(clean).catch(() => []));
+
+  const words = wordsOf(clean);
+  if (combined.length < 3 && words.length > 1) {
+    const terms = [...words].sort((a, b) => b.length - a.length).slice(0, 3);
+    const extras = (await Promise.all(terms.map((w) => photon(w).catch(() => [])))).map((arr) =>
+      rank(arr, clean),
+    );
+    const maxLen = Math.max(0, ...extras.map((arr) => arr.length));
+    for (let i = 0; i < maxLen && combined.length < 6; i++) {
+      for (const arr of extras) {
+        if (arr[i] && combined.length < 6) merge(combined, [arr[i]]);
+      }
+    }
+  }
+
+  const out = (words.length > 1 && combined.length > 1 ? combined : rank(combined, clean)).slice(0, 6);
+  if (out.length) {
+    if (suggestCache.size > 500) suggestCache.clear();
+    suggestCache.set(key, out);
+  }
+  return out;
 }
 
 export async function search(q: string): Promise<GeoPoint[]> {
-  const key = q.toLowerCase();
+  const clean = q.trim();
+  const key = clean.toLowerCase();
   if (cache.has(key)) return cache.get(key)!;
   let problem: Error | null = null;
+  let successes = 0;
   const safe = (promise: Promise<GeoPoint[]>) =>
-    promise.catch((e: Error) => {
-      problem = e;
-      console.error('Place search:', e.message);
-      return [] as GeoPoint[];
-    });
+    promise
+      .then((rows) => {
+        successes += 1;
+        return rows;
+      })
+      .catch((e: Error) => {
+        problem = e;
+        console.error('Place search:', e.message);
+        return [] as GeoPoint[];
+      });
 
-  const [main, extra] = await Promise.all([safe(nominatim(q)), safe(photon(q))]);
-  const results: GeoPoint[] = [...main];
+  // Always show Nominatim results first, then Photon results without duplicates
+  const [main, extra] = await Promise.all([safe(nominatim(clean)), safe(photon(clean))]);
+  const results: GeoPoint[] = [];
+  merge(results, main);
+
   const similar: GeoPoint[] = [];
   merge(similar, extra);
 
-  const words = wordsOf(q);
+  const words = wordsOf(clean);
   if (results.length + similar.length < 5 && words.length > 1) {
     const longest = [...words].sort((a, b) => b.length - a.length).slice(0, 3);
-    for (const more of await Promise.all(longest.map((w) => safe(photon(w))))) {
-      merge(similar, more);
+    const photonExtras = (await Promise.all(longest.map((w) => safe(photon(w))))).map((arr) =>
+      rank(arr, clean),
+    );
+    // Keep top matches from each remembered word before filling the rest
+    const maxLen = Math.max(0, ...photonExtras.map((arr) => arr.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const arr of photonExtras) {
+        if (arr[i]) merge(similar, [arr[i]]);
+      }
+    }
+
+    // If still very few results, check individual words on Nominatim sequentially (1 req/sec queue)
+    if (results.length + similar.length < 3) {
+      for (const w of longest.slice(0, 2)) {
+        const nomMore = await safe(nominatim(w));
+        merge(results, nomMore);
+      }
     }
   }
-  merge(results, rank(similar, q));
 
-  if (!results.length && problem) {
+  merge(results, similar);
+
+  if (!results.length && successes === 0 && problem) {
     throw Object.assign(
-      new Error(`Place search could not connect (${(problem as Error).message}). Try again, or drop a pin.`),
+      new Error('Place search could not connect right now. Try again, or drop a pin on the map.'),
       { status: 502 },
     );
   }

@@ -229,6 +229,7 @@ export interface AdminAccount {
 export interface ProfileData {
   role: Role;
   canEdit: boolean;
+  canEditFull?: boolean;
   isPrimary?: boolean;
   id: number;
   name: string;
